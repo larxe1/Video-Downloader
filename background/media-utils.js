@@ -32,6 +32,8 @@ const DASH_MIME_TYPES = new Set([
 
 const DIRECT_VIDEO_MIME_EXT = new Map([
   ['video/mp4', 'mp4'],
+  ['application/mp4', 'mp4'],
+  ['application/x-mp4', 'mp4'],
   ['video/x-m4v', 'mp4'],
   ['video/webm', 'webm'],
   ['video/quicktime', 'mov'],
@@ -49,7 +51,17 @@ const GENERIC_BINARY_MIMES = new Set([
 ]);
 
 const MIN_DIRECT_VIDEO_BYTES = 30 * 1024; // Ignore tiny <30KB tracking/probe responses
-const VOLATILE_RANGE_PARAMS = new Set(['bytestart', 'byteend', 'range']);
+const VOLATILE_RANGE_PARAMS = new Set([
+  'bytestart',
+  'byteend',
+  'range',
+  'start',
+  'end',
+  'sq',
+  'rn',
+  'rbuf',
+  'cb'
+]);
 
 /**
  * Safely extract a lowercase file extension from a URL pathname.
@@ -405,6 +417,80 @@ export function parseHlsAttributes(attrString) {
 }
 
 /**
+ * Parse an HLS BYTERANGE attribute value (`<length>[@<offset>]`).
+ * @param {string} rawValue
+ * @param {number|null} prevEndOffset
+ * @returns {{ length: number, offset: number } | null}
+ */
+function parseHlsByteRange(rawValue, prevEndOffset = null) {
+  if (!rawValue || typeof rawValue !== 'string') return null;
+  const parts = rawValue.trim().split('@');
+  const length = Number(parts[0]);
+  if (!Number.isFinite(length) || length <= 0) return null;
+  let offset;
+  if (parts.length > 1 && parts[1] !== '') {
+    offset = Number(parts[1]);
+    if (!Number.isFinite(offset) || offset < 0) return null;
+  } else {
+    offset = typeof prevEndOffset === 'number' && Number.isFinite(prevEndOffset) && prevEndOffset >= 0
+      ? prevEndOffset
+      : 0;
+  }
+  return { length, offset };
+}
+
+/**
+ * Resolve the effective key and DRM status for a segment from active EXT-X-KEY entries.
+ * Prefers NONE or AES-128 over unsupported DRM methods (such as FairPlay SAMPLE-AES).
+ * @param {Map<string, { method: string, keyFormat: string, key: object|null }>} activeKeys
+ * @returns {{ key: object|null, drmProtected: boolean }}
+ */
+function resolveSegmentKey(activeKeys) {
+  if (!activeKeys || activeKeys.size === 0) {
+    return { key: null, drmProtected: false };
+  }
+  let aesEntry = null;
+  let hasNone = false;
+  let hasUnsupported = false;
+
+  for (const entry of activeKeys.values()) {
+    if (entry.method === 'NONE') {
+      hasNone = true;
+    } else if (entry.method === 'AES-128' && entry.key) {
+      if (!aesEntry) aesEntry = entry;
+    } else {
+      hasUnsupported = true;
+    }
+  }
+
+  if (hasNone) {
+    return { key: null, drmProtected: false };
+  }
+  if (aesEntry) {
+    return { key: aesEntry.key, drmProtected: false };
+  }
+  return { key: null, drmProtected: hasUnsupported };
+}
+
+/**
+ * Pick the best matching audio track URI for a variant's audio group.
+ * Prefers DEFAULT=YES, then AUTOSELECT=YES, then first track in the group.
+ * @param {Array<{ groupId: string, uri: string, isDefault: boolean, autoselect: boolean }>} audioTracks
+ * @param {string} audioGroupId
+ * @returns {string|null}
+ */
+function resolveVariantAudioUri(audioTracks, audioGroupId) {
+  if (!audioGroupId) return null;
+  const matching = audioTracks.filter((t) => t.groupId === audioGroupId && t.uri);
+  if (matching.length === 0) return null;
+  const preferred =
+    matching.find((t) => t.isDefault) ||
+    matching.find((t) => t.autoselect) ||
+    matching[0];
+  return preferred ? preferred.uri : null;
+}
+
+/**
  * Parse an HLS .m3u8 master or media playlist.
  * @param {string} text
  * @param {string} baseUrl
@@ -431,7 +517,9 @@ export function parseM3u8(text, baseUrl) {
             groupId: attrs['GROUP-ID'] || '',
             name: attrs.NAME || 'Audio',
             language: attrs.LANGUAGE || '',
-            uri: new URL(attrs.URI, baseUrl).href
+            uri: new URL(attrs.URI, baseUrl).href,
+            isDefault: (attrs.DEFAULT || '').toUpperCase() === 'YES',
+            autoselect: (attrs.AUTOSELECT || '').toUpperCase() === 'YES'
           });
         }
         continue;
@@ -471,10 +559,11 @@ export function parseM3u8(text, baseUrl) {
 
     variants.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
 
-    // Flag whether variants depend on a separate audio URI (unmuxed audio)
+    // Flag whether variants depend on a separate audio URI (unmuxed audio) and resolve best audioUri
     const audioGroupWithUri = new Set(audioTracks.map((t) => t.groupId));
     for (const variant of variants) {
       variant.hasSeparateAudio = Boolean(variant.audioGroupId && audioGroupWithUri.has(variant.audioGroupId));
+      variant.audioUri = resolveVariantAudioUri(audioTracks, variant.audioGroupId);
     }
 
     return {
@@ -487,11 +576,18 @@ export function parseM3u8(text, baseUrl) {
   // Media playlist
   const segments = [];
   let initSegmentUri = null;
-  let currentKey = null;
-  let drmProtected = false;
+  let currentInitSegment = null;
+  const activeKeys = new Map();
+  let sawSegmentSinceLastKey = true;
+  let sawSupportedKey = false;
+  let sawUnsupportedKey = false;
   let pendingDuration = 0;
+  let pendingByteRangeRaw = null;
   let totalDuration = 0;
   let mediaSequence = 0;
+  let partIndex = 0;
+  let hasDiscontinuities = false;
+  const lastByteEndByUri = new Map();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -501,28 +597,64 @@ export function parseM3u8(text, baseUrl) {
       continue;
     }
 
+    if (line === '#EXT-X-DISCONTINUITY') {
+      partIndex += 1;
+      hasDiscontinuities = true;
+      continue;
+    }
+
     if (line.startsWith('#EXT-X-MAP:')) {
       const attrs = parseHlsAttributes(line.slice('#EXT-X-MAP:'.length));
       if (attrs.URI) {
-        initSegmentUri = new URL(attrs.URI, baseUrl).href;
+        const mappedUri = new URL(attrs.URI, baseUrl).href;
+        const mapByteRange = attrs.BYTERANGE ? parseHlsByteRange(attrs.BYTERANGE, null) : null;
+        if (!initSegmentUri) {
+          initSegmentUri = mappedUri;
+        }
+        currentInitSegment = {
+          uri: mappedUri,
+          byteRange: mapByteRange
+        };
       }
+      continue;
+    }
+
+    if (line.startsWith('#EXT-X-BYTERANGE:')) {
+      pendingByteRangeRaw = line.slice('#EXT-X-BYTERANGE:'.length).trim();
       continue;
     }
 
     if (line.startsWith('#EXT-X-KEY:')) {
       const attrs = parseHlsAttributes(line.slice('#EXT-X-KEY:'.length));
       const method = (attrs.METHOD || 'NONE').toUpperCase();
-      if (method === 'NONE') {
-        currentKey = null;
-      } else if (method === 'AES-128' && attrs.URI) {
-        currentKey = {
+      const keyFormat = (attrs.KEYFORMAT || 'identity').toLowerCase();
+
+      let keyObj = null;
+      if (method === 'AES-128' && attrs.URI) {
+        keyObj = {
           method,
           uri: new URL(attrs.URI, baseUrl).href,
           iv: attrs.IV || null
         };
+        sawSupportedKey = true;
+      } else if (method === 'NONE') {
+        sawSupportedKey = true;
       } else {
-        drmProtected = true;
+        sawUnsupportedKey = true;
       }
+
+      if (sawSegmentSinceLastKey) {
+        // New key declaration after a segment replaces prior keys of the same keyFormat
+        for (const existingSlot of Array.from(activeKeys.keys())) {
+          if (activeKeys.get(existingSlot).keyFormat === keyFormat) {
+            activeKeys.delete(existingSlot);
+          }
+        }
+        sawSegmentSinceLastKey = false;
+      }
+
+      const slotKey = `${keyFormat}::${method}`;
+      activeKeys.set(slotKey, { method, keyFormat, key: keyObj });
       continue;
     }
 
@@ -534,20 +666,48 @@ export function parseM3u8(text, baseUrl) {
     }
 
     if (!line.startsWith('#')) {
+      const segUri = new URL(line, baseUrl).href;
       const seq = mediaSequence + segments.length;
+
+      let byteRange = null;
+      if (pendingByteRangeRaw) {
+        const prevEnd = lastByteEndByUri.get(segUri) ?? null;
+        byteRange = parseHlsByteRange(pendingByteRangeRaw, prevEnd);
+        if (byteRange) {
+          lastByteEndByUri.set(segUri, byteRange.offset + byteRange.length);
+        }
+      }
+
+      const { key, drmProtected: segDrmProtected } = resolveSegmentKey(activeKeys);
+
       segments.push({
-        uri: new URL(line, baseUrl).href,
+        uri: segUri,
         duration: pendingDuration,
         sequence: seq,
-        key: currentKey
+        key,
+        byteRange,
+        initSegment: currentInitSegment
+          ? {
+              uri: currentInitSegment.uri,
+              byteRange: currentInitSegment.byteRange ? { ...currentInitSegment.byteRange } : null
+            }
+          : null,
+        partIndex,
+        drmProtected: segDrmProtected
       });
+
       totalDuration += pendingDuration;
       pendingDuration = 0;
+      pendingByteRangeRaw = null;
+      sawSegmentSinceLastKey = true;
     }
   }
 
   const isLive = !lines.some((l) => l === '#EXT-X-ENDLIST');
   const container = initSegmentUri ? 'mp4' : 'ts';
+  const drmProtected = segments.length > 0
+    ? segments.some((s) => s.drmProtected)
+    : (sawUnsupportedKey && !sawSupportedKey);
 
   return {
     type: 'media',
@@ -556,6 +716,7 @@ export function parseM3u8(text, baseUrl) {
     container,
     isLive,
     drmProtected,
-    totalDuration
+    totalDuration,
+    hasDiscontinuities
   };
 }

@@ -295,3 +295,150 @@ test('estimateHlsBytes computes rounded bytes for valid inputs and returns null 
   assert.equal(estimateHlsBytes(800_000, Infinity), null);
   assert.equal(estimateHlsBytes('800000', 10), null);
 });
+
+test('classifyMediaRequest accepts application/mp4, application/x-mp4, and text/plain or octet-stream manifests', () => {
+  const appMp4 = classifyMediaRequest({
+    url: 'https://cdn.example.com/stream/video',
+    contentType: 'application/mp4',
+    contentLength: 500_000
+  });
+  assert.equal(appMp4.kind, 'direct');
+  assert.equal(appMp4.ext, 'mp4');
+
+  const xMp4 = classifyMediaRequest({
+    url: 'https://cdn.example.com/stream/video2',
+    contentType: 'application/x-mp4',
+    contentLength: 500_000
+  });
+  assert.equal(xMp4.kind, 'direct');
+  assert.equal(xMp4.ext, 'mp4');
+
+  const textM3u8 = classifyMediaRequest({
+    url: 'https://cdn.example.com/live/playlist.m3u8',
+    contentType: 'text/plain; charset=utf-8'
+  });
+  assert.equal(textM3u8.kind, 'hls');
+
+  const binMpd = classifyMediaRequest({
+    url: 'https://cdn.example.com/dash/manifest.mpd',
+    contentType: 'application/octet-stream'
+  });
+  assert.equal(binMpd.kind, 'dash');
+});
+
+test('getDedupeKey strips expanded volatile params while preserving auth tokens', () => {
+  const a = getDedupeKey('https://cdn.example.com/seg?token=secret&start=0&end=1000&sq=1&rn=2&rbuf=3&cb=999');
+  const b = getDedupeKey('https://cdn.example.com/seg?token=secret&start=1001&end=2000&sq=2&rn=5&rbuf=0&cb=111');
+  assert.equal(a, b);
+  assert.equal(a, 'https://cdn.example.com/seg?token=secret');
+});
+
+test('parseM3u8 resolves audioTracks flags and variant audioUri preference', () => {
+  const master = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Spanish",LANGUAGE="es",DEFAULT=NO,AUTOSELECT=NO,URI="audio/es.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=YES,URI="audio/en.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio/main.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud2",NAME="AutoOnly",LANGUAGE="fr",DEFAULT=NO,AUTOSELECT=YES,URI="audio/fr.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,AUDIO="aud"
+720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=854x480,AUDIO="aud2"
+480p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+360p.m3u8
+`;
+  const parsed = parseM3u8(master, 'https://cdn.example.com/hls/master.m3u8');
+  assert.equal(parsed.audioTracks.length, 4);
+  assert.equal(parsed.audioTracks[0].isDefault, false);
+  assert.equal(parsed.audioTracks[2].isDefault, true);
+  assert.equal(parsed.audioTracks[2].autoselect, true);
+
+  assert.equal(parsed.variants[0].audioUri, 'https://cdn.example.com/hls/audio/main.m3u8');
+  assert.equal(parsed.variants[1].audioUri, 'https://cdn.example.com/hls/audio/fr.m3u8');
+  assert.equal(parsed.variants[2].audioUri, null);
+  assert.equal(parsed.variants[2].hasSeparateAudio, false);
+});
+
+test('parseM3u8 does not false-positive DRM when FairPlay SAMPLE-AES coexists with AES-128 or NONE', () => {
+  const dualAes = `#EXTM3U
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXT-X-KEY:METHOD=AES-128,URI="keys/aes.key"
+#EXTINF:5.0,
+seg1.ts
+#EXTINF:5.0,
+seg2.ts
+#EXT-X-ENDLIST
+`;
+  const parsedAes = parseM3u8(dualAes, 'https://cdn.example.com/v/index.m3u8');
+  assert.equal(parsedAes.drmProtected, false);
+  assert.equal(parsedAes.segments[0].drmProtected, false);
+  assert.equal(parsedAes.segments[0].key.method, 'AES-128');
+  assert.equal(parsedAes.segments[1].drmProtected, false);
+
+  const dualNone = `#EXTM3U
+#EXT-X-KEY:METHOD=NONE
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:4.0,
+seg1.ts
+#EXT-X-ENDLIST
+`;
+  const parsedNone = parseM3u8(dualNone, 'https://cdn.example.com/v/index.m3u8');
+  assert.equal(parsedNone.drmProtected, false);
+  assert.equal(parsedNone.segments[0].drmProtected, false);
+  assert.equal(parsedNone.segments[0].key, null);
+
+  const mixedDrm = `#EXTM3U
+#EXT-X-KEY:METHOD=NONE
+#EXTINF:4.0,
+intro.ts
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay"
+#EXTINF:6.0,
+protected.ts
+#EXT-X-ENDLIST
+`;
+  const parsedMixed = parseM3u8(mixedDrm, 'https://cdn.example.com/v/index.m3u8');
+  assert.equal(parsedMixed.drmProtected, true);
+  assert.equal(parsedMixed.segments[0].drmProtected, false);
+  assert.equal(parsedMixed.segments[1].drmProtected, true);
+});
+
+test('parseM3u8 parses BYTERANGE carry-forward, DISCONTINUITY partIndex, and per-segment EXT-X-MAP', () => {
+  const playlist = `#EXTM3U
+#EXT-X-MAP:URI="init1.mp4",BYTERANGE="700@0"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:1000@700
+media.mp4
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:1500
+media.mp4
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="init2.mp4",BYTERANGE="650@0"
+#EXTINF:5.0,
+#EXT-X-BYTERANGE:2000@0
+ad.mp4
+#EXT-X-ENDLIST
+`;
+  const parsed = parseM3u8(playlist, 'https://cdn.example.com/fmp4/index.m3u8');
+  assert.equal(parsed.hasDiscontinuities, true);
+  assert.equal(parsed.initSegmentUri, 'https://cdn.example.com/fmp4/init1.mp4');
+  assert.equal(parsed.container, 'mp4');
+  assert.equal(parsed.segments.length, 3);
+
+  assert.deepEqual(parsed.segments[0].byteRange, { length: 1000, offset: 700 });
+  assert.equal(parsed.segments[0].partIndex, 0);
+  assert.deepEqual(parsed.segments[0].initSegment, {
+    uri: 'https://cdn.example.com/fmp4/init1.mp4',
+    byteRange: { length: 700, offset: 0 }
+  });
+
+  // Omitted @offset carries forward prevOffset + prevLength on same URI
+  assert.deepEqual(parsed.segments[1].byteRange, { length: 1500, offset: 1700 });
+  assert.equal(parsed.segments[1].partIndex, 0);
+
+  // Discontinuity increments partIndex and updates per-segment initSegment
+  assert.equal(parsed.segments[2].partIndex, 1);
+  assert.deepEqual(parsed.segments[2].byteRange, { length: 2000, offset: 0 });
+  assert.deepEqual(parsed.segments[2].initSegment, {
+    uri: 'https://cdn.example.com/fmp4/init2.mp4',
+    byteRange: { length: 650, offset: 0 }
+  });
+});

@@ -28,3 +28,8 @@ dist/
 build/
 *.crx
 *.zip
+
+# Native Messaging FFmpeg Companion (generated locally)
+native-host/bin/
+native-host/host.cmd
+native-host/com.freevideodownloader.companion.json

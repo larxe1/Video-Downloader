@@ -29,6 +29,17 @@
   </header>
 
   <main class="app-main">
+    <section id="companion-banner" class="companion-banner" aria-live="polite">
+      <div class="companion-banner-body">
+        <span class="companion-dot" aria-hidden="true"></span>
+        <p id="companion-status-text" class="companion-status-text">Checking FFmpeg Companion…</p>
+      </div>
+      <div class="companion-banner-actions">
+        <button type="button" id="companion-copy-cmd-btn" class="btn btn-secondary btn-xs" hidden>Copy setup cmd</button>
+        <button type="button" id="companion-recheck-btn" class="btn btn-ghost btn-xs">Recheck</button>
+      </div>
+    </section>
+
     <section id="jobs-section" class="section" aria-labelledby="jobs-heading" hidden>
       <div class="section-header">
         <h2 id="jobs-heading">Stream Downloads</h2>

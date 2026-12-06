@@ -6,6 +6,10 @@ import {
 } from '../background/media-utils.js';
 
 const elements = {
+  companionBanner: document.getElementById('companion-banner'),
+  companionStatusText: document.getElementById('companion-status-text'),
+  companionCopyCmdBtn: document.getElementById('companion-copy-cmd-btn'),
+  companionRecheckBtn: document.getElementById('companion-recheck-btn'),
   videoCount: document.getElementById('video-count'),
   reloadExtBtn: document.getElementById('reload-ext-btn'),
   rescanBtn: document.getElementById('rescan-btn'),
@@ -24,7 +28,10 @@ const elements = {
 };
 
 let currentTab = null;
-const inspectedVariantsCache = new Map();
+let latestCompanion = { connected: false };
+let latestExtensionId = chrome.runtime?.id || '';
+const inspectedHlsCache = new Map();
+const inspectedDashCache = new Map();
 
 function setStatus(text) {
   elements.statusMessage.textContent = text;
@@ -32,19 +39,21 @@ function setStatus(text) {
 
 function getHostname(rawUrl) {
   try {
-    return new URL(rawUrl).hostname.replace(/^www\./, '');
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.hostname.replace(/^www\./, '');
   } catch {
     return '';
   }
 }
 
 function sortMediaItems(items) {
-  const rankKind = { direct: 0, hls: 1, dash: 2 };
+  const rankKind = { direct: 0, hls: 1, dash: 2, mse: 3 };
   return [...items].sort((a, b) => {
     if (Boolean(b.isPlaying) !== Boolean(a.isPlaying)) {
       return b.isPlaying ? 1 : -1;
     }
-    const kindDiff = (rankKind[a.kind] ?? 3) - (rankKind[b.kind] ?? 3);
+    const kindDiff = (rankKind[a.kind] ?? 4) - (rankKind[b.kind] ?? 4);
     if (kindDiff !== 0) return kindDiff;
     if ((b.height || 0) !== (a.height || 0)) {
       return (b.height || 0) - (a.height || 0);
@@ -172,6 +181,26 @@ function createMediaThumbnail(item, tabMeta) {
   return thumb;
 }
 
+function renderCompanionBanner(companion, extensionId) {
+  latestCompanion = companion || { connected: false };
+  if (extensionId) latestExtensionId = extensionId;
+
+  if (latestCompanion.connected) {
+    elements.companionBanner.classList.add('is-connected');
+    elements.companionBanner.classList.remove('is-disconnected');
+    elements.companionStatusText.textContent = latestCompanion.ffmpegVersion
+      ? `FFmpeg Companion connected (${latestCompanion.ffmpegVersion})`
+      : 'FFmpeg Companion connected';
+    elements.companionCopyCmdBtn.hidden = true;
+  } else {
+    elements.companionBanner.classList.remove('is-connected');
+    elements.companionBanner.classList.add('is-disconnected');
+    elements.companionStatusText.textContent =
+      'Built-in MP4 mode active — install FFmpeg Companion for DASH, dual-audio & large files';
+    elements.companionCopyCmdBtn.hidden = false;
+  }
+}
+
 function renderJobs(jobs) {
   elements.jobsList.replaceChildren();
   if (!jobs || jobs.length === 0) {
@@ -189,17 +218,23 @@ function renderJobs(jobs) {
 
     const name = document.createElement('span');
     name.className = 'job-name';
-    name.textContent = job.filename?.split('/').pop() || 'Video stream';
+    const shortFilename = job.filename?.split('/').pop() || 'Video stream';
+    name.textContent = shortFilename;
+    if (job.outputPath || job.filename) {
+      name.title = job.outputPath || job.filename;
+    }
 
     topRow.appendChild(name);
 
-    const isActive = ['preparing', 'downloading', 'assembling', 'saving'].includes(job.status);
+    const isActive = ['preparing', 'downloading', 'assembling', 'remuxing', 'saving'].includes(
+      job.status
+    );
     if (isActive && job.status !== 'saving') {
       const cancelBtn = document.createElement('button');
       cancelBtn.type = 'button';
       cancelBtn.className = 'btn btn-ghost btn-xs';
       cancelBtn.textContent = 'Cancel';
-      cancelBtn.setAttribute('aria-label', `Cancel download ${name.textContent}`);
+      cancelBtn.setAttribute('aria-label', `Cancel download ${shortFilename}`);
       cancelBtn.addEventListener('click', async () => {
         await chrome.runtime.sendMessage({ type: 'CANCEL_HLS_DOWNLOAD', jobId: job.id });
         setStatus('Stream download cancelled.');
@@ -212,7 +247,11 @@ function renderJobs(jobs) {
     if (isActive) {
       const progress = document.createElement('progress');
       progress.max = 100;
-      progress.value = job.progress || 0;
+      if (job.status === 'remuxing') {
+        progress.removeAttribute('value');
+      } else {
+        progress.value = job.progress || 0;
+      }
       li.appendChild(progress);
     }
 
@@ -220,17 +259,23 @@ function renderJobs(jobs) {
     meta.className = job.status === 'error' ? 'job-error' : 'job-meta';
 
     if (job.status === 'preparing') {
-      meta.textContent = 'Reading stream playlist…';
+      meta.textContent = job.note || 'Reading stream playlist…';
     } else if (job.status === 'downloading') {
       const sizeStr = formatBytes(job.bytesDownloaded);
       meta.textContent = `Downloading ${job.completedSegments}/${job.totalSegments} parts (${job.progress || 0}%)${sizeStr ? ` · ${sizeStr}` : ''}`;
     } else if (job.status === 'assembling') {
-      meta.textContent = 'Combining segments into video file…';
+      const sizeStr = formatBytes(job.bytesDownloaded);
+      meta.textContent =
+        job.note ||
+        `Combining segments into MP4…${sizeStr ? ` · ${sizeStr}` : ''}`;
+    } else if (job.status === 'remuxing') {
+      meta.textContent = job.note || 'Remuxing to faststart MP4…';
     } else if (job.status === 'saving') {
       meta.textContent = 'Saving to Downloads…';
     } else if (job.status === 'completed') {
       const sizeStr = formatBytes(job.bytesDownloaded);
-      meta.textContent = `Saved to Downloads${sizeStr ? ` · ${sizeStr}` : ''}`;
+      const parts = [job.note || 'Saved to Downloads', sizeStr].filter(Boolean);
+      meta.textContent = parts.join(' · ');
     } else if (job.status === 'cancelled') {
       meta.textContent = 'Cancelled';
     } else if (job.status === 'error') {
@@ -242,23 +287,31 @@ function renderJobs(jobs) {
   }
 }
 
-async function copyUrlWithFeedback(url, button) {
+async function copyTextWithFeedback(text, button, labelText, statusText) {
   try {
-    await navigator.clipboard.writeText(url);
+    await navigator.clipboard.writeText(text);
     const original = button.textContent;
-    button.textContent = 'Copied';
-    setStatus('Video link copied to clipboard.');
+    button.textContent = labelText;
+    setStatus(statusText);
     setTimeout(() => {
       button.textContent = original;
     }, 1500);
   } catch {
-    setStatus('Could not copy link to clipboard.');
+    setStatus('Could not copy to clipboard.');
   }
 }
 
-function renderVariantsBox(container, item, title, parsed) {
+function renderHlsVariantsBox(container, item, title, parsed) {
   container.replaceChildren();
   container.hidden = false;
+
+  if (parsed.drmProtected) {
+    const note = document.createElement('p');
+    note.className = 'variant-note';
+    note.textContent = 'DRM Protected stream — encrypted playback cannot be downloaded.';
+    container.appendChild(note);
+    return;
+  }
 
   if (parsed.type === 'master' && parsed.variants.length > 0) {
     const list = document.createElement('ul');
@@ -288,8 +341,10 @@ function renderVariantsBox(container, item, title, parsed) {
         const res = await chrome.runtime.sendMessage({
           type: 'START_HLS_DOWNLOAD',
           url: variant.url,
+          audioUrl: variant.audioUri || null,
           title,
-          qualityLabel: variant.qualityLabel
+          qualityLabel: variant.qualityLabel,
+          tabId: currentTab?.id
         });
         btn.disabled = false;
         if (!res?.ok) {
@@ -305,14 +360,19 @@ function renderVariantsBox(container, item, title, parsed) {
     container.appendChild(list);
     if (anySeparateAudio) {
       const note = document.createElement('p');
-      note.className = 'variant-note';
-      note.textContent = 'Note: This stream keeps audio on a separate track; downloaded video may have no sound.';
+      if (latestCompanion.connected) {
+        note.className = 'variant-note is-info';
+        note.textContent = 'Separate audio and video tracks will be muxed automatically into MP4.';
+      } else {
+        note.className = 'variant-note';
+        note.textContent =
+          'This stream keeps audio on a separate track; install FFmpeg Companion to mux audio & video automatically into MP4.';
+      }
       container.appendChild(note);
     }
     return;
   }
 
-  // Single media playlist: start directly
   const singleBtn = document.createElement('button');
   singleBtn.type = 'button';
   singleBtn.className = 'btn btn-primary btn-sm';
@@ -320,7 +380,7 @@ function renderVariantsBox(container, item, title, parsed) {
   const durationStr = formatDuration(parsed.totalDuration || item.duration);
   const singleDetails = [
     durationStr,
-    singleEst ? `~${singleEst}` : (parsed.isLive || item.isLive ? 'Live' : '')
+    singleEst ? `~${singleEst}` : parsed.isLive || item.isLive ? 'Live' : ''
   ].filter(Boolean);
   singleBtn.textContent = `Download Stream${singleDetails.length > 0 ? ` (${singleDetails.join(' · ')})` : ''}`;
   singleBtn.addEventListener('click', async () => {
@@ -328,7 +388,9 @@ function renderVariantsBox(container, item, title, parsed) {
     const res = await chrome.runtime.sendMessage({
       type: 'START_HLS_DOWNLOAD',
       url: item.url,
-      title
+      audioUrl: item.audioUrl || null,
+      title,
+      tabId: currentTab?.id
     });
     singleBtn.disabled = false;
     if (!res?.ok) {
@@ -336,6 +398,81 @@ function renderVariantsBox(container, item, title, parsed) {
     }
   });
   container.appendChild(singleBtn);
+}
+
+function renderDashVariantsBox(container, item, title, parsed) {
+  container.replaceChildren();
+  container.hidden = false;
+
+  if (parsed.drmProtected) {
+    const schemes = parsed.drmSchemes?.length ? ` (${parsed.drmSchemes.join(', ')})` : '';
+    const note = document.createElement('p');
+    note.className = 'variant-note';
+    note.textContent = `DRM Protected stream${schemes} — cannot be downloaded.`;
+    container.appendChild(note);
+    return;
+  }
+
+  const videoTracks = parsed.videoTracks || [];
+  if (videoTracks.length === 0) {
+    const note = document.createElement('p');
+    note.className = 'variant-note';
+    note.textContent = 'No downloadable DASH video tracks found in manifest.';
+    container.appendChild(note);
+    return;
+  }
+
+  const defaultAudioId = parsed.audioTracks?.[0]?.id;
+  const list = document.createElement('ul');
+  list.className = 'variants-list';
+
+  for (const track of videoTracks) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-primary btn-sm variant-btn';
+    const est = formatBytes(
+      track.estimatedSizeBytes || estimateHlsBytes(track.bandwidth, parsed.totalDuration)
+    );
+    const label = track.qualityLabel || (track.height ? `${track.height}p` : 'Video');
+    btn.textContent = `Download ${label}${est ? ` (~${est})` : ''}`;
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      setStatus(`Starting ${label} DASH download…`);
+      const res = await chrome.runtime.sendMessage({
+        type: 'START_DASH_DOWNLOAD',
+        url: item.url,
+        videoTrackId: track.id,
+        audioTrackId: defaultAudioId,
+        title,
+        qualityLabel: label,
+        tabId: currentTab?.id
+      });
+      btn.disabled = false;
+      if (!res?.ok) {
+        setStatus(res?.error || 'Failed to start DASH download.');
+      } else {
+        setStatus(`Downloading ${label} DASH stream…`);
+      }
+    });
+    li.appendChild(btn);
+    list.appendChild(li);
+  }
+
+  container.appendChild(list);
+
+  if (parsed.audioTracks?.length > 0) {
+    const note = document.createElement('p');
+    if (latestCompanion.connected) {
+      note.className = 'variant-note is-info';
+      note.textContent = 'Video and audio tracks will be muxed automatically into MP4.';
+    } else {
+      note.className = 'variant-note';
+      note.textContent =
+        'DASH stream has separate audio; install FFmpeg Companion to mux audio & video into MP4.';
+    }
+    container.appendChild(note);
+  }
 }
 
 function renderVideos(tabState) {
@@ -348,10 +485,15 @@ function renderVideos(tabState) {
     elements.videoCount.textContent = 'No videos found yet';
     elements.emptyState.hidden = false;
 
-    if (tabMeta.hasBlobVideo) {
-      elements.emptyTitle.textContent = 'Protected or streaming-only player detected';
+    if (tabMeta.hasActiveDrm === true) {
+      elements.emptyTitle.textContent = 'DRM-protected video detected';
+      elements.emptyDesc.textContent = tabMeta.drmKeySystem
+        ? `This video uses hardware/EME DRM (${tabMeta.drmKeySystem}) and cannot be downloaded.`
+        : 'This video uses DRM encryption and cannot be downloaded.';
+    } else if (tabMeta.hasBlobVideo && !tabMeta.hasActiveDrm) {
+      elements.emptyTitle.textContent = 'Streaming player detected';
       elements.emptyDesc.textContent =
-        'This video uses an encrypted or split browser stream without a direct downloadable file. Try clicking Rescan after playback starts.';
+        'Streaming player detected — play for a few seconds or click Rescan.';
     } else {
       elements.emptyTitle.textContent = 'No videos detected on this tab yet';
       elements.emptyDesc.textContent =
@@ -371,6 +513,7 @@ function renderVideos(tabState) {
     li.className = 'media-card';
 
     const displayTitle = item.title || fallbackTitle || getNameFromUrl(item.url);
+    const isDrmProtected = item.drmProtected === true;
 
     const top = document.createElement('div');
     top.className = 'media-top';
@@ -390,6 +533,10 @@ function renderVideos(tabState) {
 
     if (item.isPlaying) {
       metaRow.appendChild(createBadge('Playing', 'badge-playing'));
+    }
+
+    if (isDrmProtected) {
+      metaRow.appendChild(createBadge('DRM Protected', 'badge-danger'));
     }
 
     const activeWidth = item.width || tabMeta.activeMeta?.width || 0;
@@ -444,90 +591,210 @@ function renderVideos(tabState) {
       dlBtn.type = 'button';
       dlBtn.className = 'btn btn-primary btn-sm';
       dlBtn.textContent = 'Download';
+      dlBtn.disabled = isDrmProtected;
       dlBtn.setAttribute('aria-label', `Download ${displayTitle} (${item.formatLabel})`);
-      dlBtn.addEventListener('click', async () => {
-        dlBtn.disabled = true;
-        setStatus('Starting download…');
-        const res = await chrome.runtime.sendMessage({
-          type: 'START_DIRECT_DOWNLOAD',
-          url: item.url,
-          title: displayTitle,
-          ext: item.ext
+      if (isDrmProtected) {
+        dlBtn.title = 'DRM-protected streams cannot be downloaded';
+      } else {
+        dlBtn.addEventListener('click', async () => {
+          dlBtn.disabled = true;
+          setStatus('Starting download…');
+          const res = await chrome.runtime.sendMessage({
+            type: 'START_DIRECT_DOWNLOAD',
+            url: item.url,
+            title: displayTitle,
+            ext: item.ext || 'mp4',
+            tabId: currentTab?.id
+          });
+          dlBtn.disabled = false;
+          if (res?.ok) {
+            dlBtn.textContent = 'Saved!';
+            setStatus(`Downloading ${res.filename}`);
+            setTimeout(() => {
+              dlBtn.textContent = 'Download';
+            }, 1800);
+          } else {
+            setStatus(res?.error || 'Download failed.');
+          }
         });
-        dlBtn.disabled = false;
-        if (res?.ok) {
-          dlBtn.textContent = 'Saved!';
-          setStatus(`Downloading ${res.filename}`);
-          setTimeout(() => {
-            dlBtn.textContent = 'Download';
-          }, 1800);
-        } else {
-          setStatus(res?.error || 'Download failed.');
-        }
-      });
+      }
       actions.appendChild(dlBtn);
     } else if (item.kind === 'hls') {
       const dlBestBtn = document.createElement('button');
       dlBestBtn.type = 'button';
       dlBestBtn.className = 'btn btn-primary btn-sm';
       dlBestBtn.textContent = 'Download';
+      dlBestBtn.disabled = isDrmProtected;
       dlBestBtn.setAttribute('aria-label', `Download ${displayTitle} HLS stream`);
-      dlBestBtn.addEventListener('click', async () => {
-        dlBestBtn.disabled = true;
-        setStatus('Preparing HLS stream…');
-        const res = await chrome.runtime.sendMessage({
-          type: 'START_HLS_DOWNLOAD',
-          url: item.url,
-          title: displayTitle
+      if (isDrmProtected) {
+        dlBestBtn.title = 'DRM-protected streams cannot be downloaded';
+      } else {
+        dlBestBtn.addEventListener('click', async () => {
+          dlBestBtn.disabled = true;
+          setStatus('Preparing HLS stream…');
+          const res = await chrome.runtime.sendMessage({
+            type: 'START_HLS_DOWNLOAD',
+            url: item.url,
+            audioUrl: item.audioUrl || null,
+            title: displayTitle,
+            tabId: currentTab?.id
+          });
+          dlBestBtn.disabled = false;
+          if (!res?.ok) {
+            setStatus(res?.error || 'Could not start stream download.');
+          } else {
+            setStatus('Downloading stream segments…');
+          }
         });
-        dlBestBtn.disabled = false;
-        if (!res?.ok) {
-          setStatus(res?.error || 'Could not start stream download.');
-        } else {
-          setStatus('Downloading stream segments…');
-        }
-      });
+      }
       actions.appendChild(dlBestBtn);
 
       const qualitiesBtn = document.createElement('button');
       qualitiesBtn.type = 'button';
       qualitiesBtn.className = 'btn btn-secondary btn-sm';
       qualitiesBtn.textContent = 'Qualities';
+      qualitiesBtn.disabled = isDrmProtected;
       qualitiesBtn.setAttribute('aria-label', `Choose quality for ${displayTitle}`);
       qualitiesBtn.addEventListener('click', async () => {
         if (!variantsBox.hidden) {
           variantsBox.hidden = true;
           return;
         }
-        if (inspectedVariantsCache.has(item.url)) {
-          renderVariantsBox(variantsBox, item, displayTitle, inspectedVariantsCache.get(item.url));
+        if (inspectedHlsCache.has(item.url)) {
+          renderHlsVariantsBox(variantsBox, item, displayTitle, inspectedHlsCache.get(item.url));
           return;
         }
         qualitiesBtn.disabled = true;
         qualitiesBtn.textContent = 'Loading…';
-        const res = await chrome.runtime.sendMessage({ type: 'INSPECT_HLS', url: item.url });
+        const res = await chrome.runtime.sendMessage({
+          type: 'INSPECT_HLS',
+          url: item.url,
+          tabId: currentTab?.id
+        });
         qualitiesBtn.disabled = false;
         qualitiesBtn.textContent = 'Qualities';
         if (res?.ok && res.parsed) {
-          inspectedVariantsCache.set(item.url, res.parsed);
-          renderVariantsBox(variantsBox, item, displayTitle, res.parsed);
+          inspectedHlsCache.set(item.url, res.parsed);
+          renderHlsVariantsBox(variantsBox, item, displayTitle, res.parsed);
         } else {
           setStatus(res?.error || 'Could not inspect stream qualities.');
         }
       });
       actions.appendChild(qualitiesBtn);
     } else if (item.kind === 'dash') {
-      const noteBadge = createBadge('Split DASH stream', 'badge-warn');
-      actions.appendChild(noteBadge);
+      const dlDashBtn = document.createElement('button');
+      dlDashBtn.type = 'button';
+      dlDashBtn.className = 'btn btn-primary btn-sm';
+      dlDashBtn.textContent = 'Download';
+      dlDashBtn.disabled = isDrmProtected;
+      dlDashBtn.setAttribute('aria-label', `Download ${displayTitle} DASH stream`);
+      if (isDrmProtected) {
+        dlDashBtn.title = 'DRM-protected streams cannot be downloaded';
+      } else {
+        dlDashBtn.addEventListener('click', async () => {
+          dlDashBtn.disabled = true;
+          setStatus('Preparing DASH stream…');
+          const res = await chrome.runtime.sendMessage({
+            type: 'START_DASH_DOWNLOAD',
+            url: item.url,
+            title: displayTitle,
+            tabId: currentTab?.id
+          });
+          dlDashBtn.disabled = false;
+          if (!res?.ok) {
+            setStatus(res?.error || 'Could not start DASH download.');
+          } else {
+            setStatus('Downloading DASH stream…');
+          }
+        });
+      }
+      actions.appendChild(dlDashBtn);
+
+      const qualitiesBtn = document.createElement('button');
+      qualitiesBtn.type = 'button';
+      qualitiesBtn.className = 'btn btn-secondary btn-sm';
+      qualitiesBtn.textContent = 'Qualities';
+      qualitiesBtn.disabled = isDrmProtected;
+      qualitiesBtn.setAttribute('aria-label', `Choose DASH quality for ${displayTitle}`);
+      qualitiesBtn.addEventListener('click', async () => {
+        if (!variantsBox.hidden) {
+          variantsBox.hidden = true;
+          return;
+        }
+        if (inspectedDashCache.has(item.url)) {
+          renderDashVariantsBox(variantsBox, item, displayTitle, inspectedDashCache.get(item.url));
+          return;
+        }
+        qualitiesBtn.disabled = true;
+        qualitiesBtn.textContent = 'Loading…';
+        const res = await chrome.runtime.sendMessage({
+          type: 'INSPECT_DASH',
+          url: item.url,
+          tabId: currentTab?.id
+        });
+        qualitiesBtn.disabled = false;
+        qualitiesBtn.textContent = 'Qualities';
+        if (res?.ok && res.parsed) {
+          inspectedDashCache.set(item.url, res.parsed);
+          renderDashVariantsBox(variantsBox, item, displayTitle, res.parsed);
+        } else {
+          setStatus(res?.error || 'Could not inspect DASH qualities.');
+        }
+      });
+      actions.appendChild(qualitiesBtn);
+    } else if (item.kind === 'mse') {
+      const dlMseBtn = document.createElement('button');
+      dlMseBtn.type = 'button';
+      dlMseBtn.className = 'btn btn-primary btn-sm';
+      dlMseBtn.textContent = 'Download';
+      dlMseBtn.disabled = isDrmProtected;
+      dlMseBtn.setAttribute('aria-label', `Download ${displayTitle} MSE stream`);
+      if (isDrmProtected) {
+        dlMseBtn.title = 'DRM-protected streams cannot be downloaded';
+      } else {
+        if (!latestCompanion.connected) {
+          dlMseBtn.title = 'Requires FFmpeg Companion';
+        }
+        dlMseBtn.addEventListener('click', async () => {
+          dlMseBtn.disabled = true;
+          setStatus(
+            latestCompanion.connected
+              ? 'Exporting buffered MSE stream…'
+              : 'FFmpeg Companion required for MSE download…'
+          );
+          const res = await chrome.runtime.sendMessage({
+            type: 'START_MSE_DOWNLOAD',
+            tabId: currentTab?.id,
+            frameId: item.frameId,
+            streamId: item.streamId,
+            title: displayTitle
+          });
+          dlMseBtn.disabled = false;
+          if (!res?.ok) {
+            setStatus(res?.error || 'Could not export MSE stream.');
+          } else {
+            setStatus('Saving MSE stream via FFmpeg Companion…');
+          }
+        });
+      }
+      actions.appendChild(dlMseBtn);
+
+      if (!latestCompanion.connected) {
+        actions.appendChild(createBadge('Companion required', 'badge-warn'));
+      }
     }
 
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'btn btn-secondary btn-sm';
-    copyBtn.textContent = 'Copy URL';
-    copyBtn.setAttribute('aria-label', `Copy video link for ${displayTitle}`);
-    copyBtn.addEventListener('click', () => copyUrlWithFeedback(item.url, copyBtn));
-    actions.appendChild(copyBtn);
+    if (item.url && /^https?:\/\//i.test(item.url)) {
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn btn-secondary btn-sm';
+      copyBtn.textContent = 'Copy URL';
+      copyBtn.setAttribute('aria-label', `Copy video link for ${displayTitle}`);
+      copyBtn.addEventListener('click', () =>
+        copyTextWithFeedback(item.url, copyBtn, 'Copied', 'Video link copied to clipboard.')
+      );
+      actions.appendChild(copyBtn);
+    }
 
     li.appendChild(actions);
     li.appendChild(variantsBox);
@@ -562,6 +829,7 @@ async function refreshState() {
 
   if (!state) return;
 
+  renderCompanionBanner(state.companion, state.extensionId);
   renderSettings(state.settings);
   renderJobs(state.jobs);
   renderVideos(state);
@@ -583,7 +851,10 @@ async function init() {
         type: 'GET_TAB_STATE',
         tabId: currentTab?.id ?? -1
       });
-      if (state?.settings) renderSettings(state.settings);
+      if (state) {
+        renderCompanionBanner(state.companion, state.extensionId);
+        if (state.settings) renderSettings(state.settings);
+      }
     } catch {
       // Ignore if background is still waking up
     }
@@ -595,6 +866,36 @@ async function init() {
   // Trigger a lightweight page scan so already-loaded <video> tags appear immediately
   chrome.runtime.sendMessage({ type: 'RESCAN_TAB', tabId: currentTab.id }).catch(() => {});
 }
+
+elements.companionRecheckBtn.addEventListener('click', async () => {
+  elements.companionRecheckBtn.disabled = true;
+  setStatus('Checking FFmpeg Companion…');
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'CHECK_COMPANION' });
+    renderCompanionBanner(res, latestExtensionId);
+    if (res?.connected) {
+      setStatus(`FFmpeg Companion connected (${res.ffmpegVersion || 'ready'}).`);
+    } else {
+      setStatus(res?.error || 'FFmpeg Companion not detected.');
+    }
+    await refreshState();
+  } catch {
+    setStatus('Could not check FFmpeg Companion.');
+  } finally {
+    elements.companionRecheckBtn.disabled = false;
+  }
+});
+
+elements.companionCopyCmdBtn.addEventListener('click', () => {
+  const extId = latestExtensionId || chrome.runtime?.id || '<EXTENSION_ID>';
+  const cmd = `native-host\\install-companion.bat -ExtensionId ${extId}`;
+  copyTextWithFeedback(
+    cmd,
+    elements.companionCopyCmdBtn,
+    'Copied',
+    'Setup command copied to clipboard.'
+  );
+});
 
 elements.reloadExtBtn.addEventListener('click', () => {
   elements.reloadExtBtn.disabled = true;
