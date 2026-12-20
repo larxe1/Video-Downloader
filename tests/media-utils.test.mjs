@@ -1,13 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  classifyHlsPlaylistRole,
   classifyMediaRequest,
+  cleanVideoTitle,
   estimateHlsBytes,
+  extractAudioBitrateHint,
   formatBytes,
   formatDuration,
   getDedupeKey,
+  getHlsAssetGroupKey,
+  getNameFromUrl,
+  isGenericTitle,
   parseM3u8,
   pickVideoThumbnail,
+  reconcileHlsItems,
   sanitizeFilename,
   sanitizeThumbnailUrl
 } from '../background/media-utils.js';
@@ -441,4 +448,257 @@ ad.mp4
     uri: 'https://cdn.example.com/fmp4/init2.mp4',
     byteRange: { length: 650, offset: 0 }
   });
+});
+
+test('parseM3u8 parses Twitter-style master playlist with separate audio renditions and video-only codecs fallback', () => {
+  const twitterMaster = `#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-32000",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="https://video.twimg.com/ext_tw_video/123456/pu/pl/mp4a/32000/abc.m3u8?tag=12"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-64000",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="https://video.twimg.com/ext_tw_video/123456/pu/pl/mp4a/64000/def.m3u8?tag=12"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-128000",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="https://video.twimg.com/ext_tw_video/123456/pu/pl/mp4a/128000/ghi.m3u8?tag=12"
+#EXT-X-STREAM-INF:BANDWIDTH=2176000,RESOLUTION=1280x720,CODECS="avc1.640020,mp4a.40.2",AUDIO="audio-128000"
+https://video.twimg.com/ext_tw_video/123456/pu/pl/avc1/720x1280/v720.m3u8?tag=12
+#EXT-X-STREAM-INF:BANDWIDTH=832000,RESOLUTION=640x360,CODECS="avc1.4d001f"
+https://video.twimg.com/ext_tw_video/123456/pu/pl/avc1/360x640/v360.m3u8?tag=12
+`;
+  const parsed = parseM3u8(twitterMaster, 'https://video.twimg.com/ext_tw_video/123456/pu/pl/master.m3u8?tag=12');
+  assert.equal(parsed.type, 'master');
+  assert.equal(parsed.variants.length, 2);
+  assert.equal(parsed.variants[0].hasSeparateAudio, true);
+  assert.equal(
+    parsed.variants[0].audioUri,
+    'https://video.twimg.com/ext_tw_video/123456/pu/pl/mp4a/128000/ghi.m3u8?tag=12'
+  );
+  // Video-only CODECS without AUDIO attribute falls back to default audio rendition
+  assert.equal(parsed.variants[1].hasSeparateAudio, true);
+  assert.equal(
+    parsed.variants[1].audioUri,
+    'https://video.twimg.com/ext_tw_video/123456/pu/pl/mp4a/32000/abc.m3u8?tag=12'
+  );
+});
+
+test('parseM3u8 detects raw ADTS .aac media playlists as container aac', () => {
+  const aacPlaylist = `#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXTINF:5.0,
+seg0.aac
+#EXTINF:5.0,
+seg1.aac
+#EXT-X-ENDLIST
+`;
+  const parsed = parseM3u8(aacPlaylist, 'https://cdn.example.com/hls/audio/index.m3u8');
+  assert.equal(parsed.type, 'media');
+  assert.equal(parsed.container, 'aac');
+  assert.equal(classifyHlsPlaylistRole('https://cdn.example.com/hls/audio/index.m3u8', parsed), 'audio');
+});
+
+test('classifyHlsPlaylistRole, getHlsAssetGroupKey, and reconcileHlsItems clean up Twitter split playlists', () => {
+  const masterUrl = 'https://video.twimg.com/ext_tw_video/999/pu/pl/master.m3u8?tag=12';
+  const childVideoUrl = 'https://video.twimg.com/ext_tw_video/999/pu/pl/avc1/720x1280/v720.m3u8?tag=12';
+  const childAudioLowUrl = 'https://video.twimg.com/ext_tw_video/999/pu/pl/mp4a/64000/a64.m3u8?tag=12';
+  const childAudioHighUrl = 'https://video.twimg.com/ext_tw_video/999/pu/pl/mp4a/128000/a128.m3u8?tag=12';
+
+  assert.equal(classifyHlsPlaylistRole(childVideoUrl), 'video');
+  assert.equal(classifyHlsPlaylistRole(childAudioHighUrl), 'audio');
+  assert.equal(extractAudioBitrateHint(childAudioHighUrl), 128000);
+  assert.equal(
+    getHlsAssetGroupKey(childVideoUrl),
+    'https://video.twimg.com/ext_tw_video/999/pu/pl'
+  );
+  assert.equal(
+    getHlsAssetGroupKey(childAudioHighUrl),
+    'https://video.twimg.com/ext_tw_video/999/pu/pl'
+  );
+
+  const relations = {
+    [getDedupeKey(childVideoUrl)]: {
+      masterDedupeKey: getDedupeKey(masterUrl),
+      role: 'video',
+      audioUri: childAudioHighUrl
+    },
+    [getDedupeKey(childAudioHighUrl)]: {
+      masterDedupeKey: getDedupeKey(masterUrl),
+      role: 'audio',
+      audioUri: childAudioHighUrl
+    }
+  };
+
+  // Case 1: Master present -> hides child video & audio playlists, keeps master
+  const withMaster = reconcileHlsItems(
+    [
+      { kind: 'hls', url: masterUrl, dedupeKey: getDedupeKey(masterUrl), isMasterPlaylist: true, hasSeparateAudio: true, audioUrl: childAudioHighUrl },
+      { kind: 'hls', url: childVideoUrl, dedupeKey: getDedupeKey(childVideoUrl) },
+      { kind: 'hls', url: childAudioHighUrl, dedupeKey: getDedupeKey(childAudioHighUrl) }
+    ],
+    relations
+  );
+  assert.equal(withMaster.length, 1);
+  assert.equal(withMaster[0].url, masterUrl);
+
+  // Case 2: Master absent (e.g. SPA navigation cleared master) -> hides audio-only, keeps child video & attaches highest-bitrate audioUrl
+  const withoutMaster = reconcileHlsItems(
+    [
+      { kind: 'hls', url: childVideoUrl, dedupeKey: getDedupeKey(childVideoUrl) },
+      { kind: 'hls', url: childAudioLowUrl, dedupeKey: getDedupeKey(childAudioLowUrl) },
+      { kind: 'hls', url: childAudioHighUrl, dedupeKey: getDedupeKey(childAudioHighUrl) }
+    ],
+    {}
+  );
+  assert.equal(withoutMaster.length, 1);
+  assert.equal(withoutMaster[0].url, childVideoUrl);
+  assert.equal(withoutMaster[0].hasSeparateAudio, true);
+  assert.equal(withoutMaster[0].audioUrl, childAudioHighUrl);
+});
+
+test('isGenericTitle flags empty, nav/player boilerplate, hostnames, and numeric/hex/UUID strings', () => {
+  for (const generic of [
+    '',
+    '   ',
+    null,
+    undefined,
+    'Home',
+    'Explore',
+    'Search',
+    'Notifications',
+    'Messages',
+    'Bookmarks',
+    'Profile',
+    'For You',
+    'Following',
+    'X',
+    'Twitter',
+    'RedGIFs',
+    'Watch',
+    'Video',
+    'Videos',
+    'Playlist',
+    'Master',
+    'Index',
+    'Manifest',
+    'Chunklist',
+    'Stream',
+    'Media',
+    'Untitled',
+    'Audio',
+    'Clip',
+    'Video Player',
+    'Embedded video',
+    'Play',
+    '(3) Home / X',
+    '• Notifications / Twitter',
+    'x.com',
+    'twitter.com',
+    'redgifs.com',
+    'video.twimg.com',
+    'media.redgifs.com',
+    '1234567890',
+    'abcdef0123456789',
+    '550e8400-e29b-41d4-a716-446655440000'
+  ]) {
+    assert.equal(isGenericTitle(generic), true, `Expected generic: ${String(generic)}`);
+  }
+
+  for (const real of [
+    'Author Name - Launch demo walkthrough',
+    'Tall Graceful Fox',
+    'How to bake sourdough bread',
+    'cats.webm',
+    'My Cool Video 2026',
+    'Cafe Tour in Tokyo',
+    'Fade to Black Live'
+  ]) {
+    assert.equal(isGenericTitle(real), false, `Expected non-generic: ${real}`);
+  }
+});
+
+test('cleanVideoTitle normalizes Twitter/X, badges, URLs, site suffixes, smart quotes, and length', () => {
+  assert.equal(
+    cleanVideoTitle('(3) Jane Doe on X: "Watch this launch https://t.co/abc123" / X'),
+    'Jane Doe - Watch this launch'
+  );
+  assert.equal(
+    cleanVideoTitle('[12+] John Smith on Twitter: \u201cHello world\u201d / Twitter'),
+    'John Smith - Hello world'
+  );
+  assert.equal(
+    cleanVideoTitle('• Author on X: "https://t.co/onlylink" / X'),
+    'Author'
+  );
+  assert.equal(
+    cleanVideoTitle('Tall Graceful Fox | RedGIFs'),
+    'Tall Graceful Fox'
+  );
+  assert.equal(
+    cleanVideoTitle('Tall Graceful Fox - Redgifs'),
+    'Tall Graceful Fox'
+  );
+  assert.equal(
+    cleanVideoTitle('Big Buck Bunny - YouTube'),
+    'Big Buck Bunny'
+  );
+  assert.equal(
+    cleanVideoTitle('Cool highlight\n\nwith   extra\tspaces https://example.com/share/123 - Reddit'),
+    'Cool highlight with extra spaces'
+  );
+  assert.equal(cleanVideoTitle('  "   "  '), '');
+  assert.equal(cleanVideoTitle('https://t.co/onlylink'), '');
+
+  const longTitle =
+    'Breaking news announcement covering an extremely detailed walkthrough of rocket propulsion systems and orbital mechanics';
+  const cleanedLong = cleanVideoTitle(longTitle);
+  assert.ok(cleanedLong.length <= 90, `Expected <= 90 chars, got ${cleanedLong.length}: ${cleanedLong}`);
+  assert.ok(!cleanedLong.endsWith(' '), 'Should not end with whitespace');
+  assert.ok(longTitle.startsWith(cleanedLong), 'Should truncate cleanly at a word boundary');
+});
+
+test('getNameFromUrl splits PascalCase RedGifs slugs and skips meaningless HLS path segments', () => {
+  assert.equal(
+    getNameFromUrl('https://www.redgifs.com/watch/TallGracefulFox'),
+    'Tall Graceful Fox'
+  );
+  assert.equal(
+    getNameFromUrl('https://media.redgifs.com/TallGracefulFox-mobile.mp4'),
+    'Tall Graceful Fox'
+  );
+  assert.equal(
+    getNameFromUrl('https://media.redgifs.com/TallGracefulFox-silent.mp4'),
+    'Tall Graceful Fox'
+  );
+  assert.equal(
+    getNameFromUrl('https://media.redgifs.com/TallGracefulFox-poster.jpg'),
+    'Tall Graceful Fox'
+  );
+  assert.equal(
+    getNameFromUrl('https://cdn.example.com/shows/nature-documentary/master.m3u8'),
+    'nature documentary'
+  );
+  assert.equal(
+    getNameFromUrl('https://cdn.example.com/clips/camelCaseDemo/hls/playlist.m3u8'),
+    'camel Case Demo'
+  );
+  assert.equal(
+    getNameFromUrl('https://video.twimg.com/ext_tw_video/1234567890/pu/pl/avc1/1280x720/playlist.m3u8'),
+    'video.twimg.com'
+  );
+  assert.equal(
+    getNameFromUrl('https://cdn.example.com/movies/big_buck_bunny.mp4'),
+    'big buck bunny'
+  );
+});
+
+test('sanitizeFilename normalizes smart quotes/dashes and truncates cleanly at word boundaries', () => {
+  assert.equal(
+    sanitizeFilename('\u201cHero\u2019s Journey\u201d \u2014 Part 1', 'mp4'),
+    "Hero's Journey - Part 1.mp4"
+  );
+
+  const longRaw =
+    'A remarkably comprehensive documentary explaining modern distributed systems architecture, consensus algorithms, and fault tolerance';
+  const result = sanitizeFilename(longRaw, 'mp4');
+  assert.ok(result.endsWith('.mp4'));
+  const stem = result.slice(0, -4);
+  assert.ok(stem.length <= 100, `Expected stem <= 100 chars, got ${stem.length}: ${stem}`);
+  assert.ok(!/[.,;:!?\-\s]$/.test(stem), `Should not end with trailing punctuation: "${stem}"`);
+  assert.ok(longRaw.startsWith(stem), `Expected word-boundary prefix, got: "${stem}"`);
 });

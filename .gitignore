@@ -32,4 +32,5 @@ build/
 # Native Messaging FFmpeg Companion (generated locally)
 native-host/bin/
 native-host/host.cmd
+native-host/fvd-host.exe
 native-host/com.freevideodownloader.companion.json

@@ -644,6 +644,101 @@ function demuxTsPart(chunks) {
   };
 }
 
+/**
+ * Demux raw ADTS AAC segments (optionally prefixed with HLS ID3v2 timestamp tags) into AAC frames.
+ * @param {Uint8Array[]} chunks
+ * @returns {{ audioSamples: Array<{ data: Uint8Array, pts90k: number, dts90k: number }>, audioConfig: object|null }}
+ */
+function demuxRawAdtsPart(chunks) {
+  const data = concatUint8(chunks);
+  const audioSamples = [];
+  let audioConfig = null;
+  let pos = 0;
+  let totalFrames = 0;
+
+  while (pos < data.length) {
+    // Skip HLS RFC 8216 ID3v2 tags ('ID3' + 2-byte version + 1-byte flags + 4-byte synchsafe size)
+    if (
+      pos + 10 <= data.length &&
+      data[pos] === 0x49 &&
+      data[pos + 1] === 0x44 &&
+      data[pos + 2] === 0x33
+    ) {
+      const tagSize =
+        ((data[pos + 6] & 0x7f) << 21) |
+        ((data[pos + 7] & 0x7f) << 14) |
+        ((data[pos + 8] & 0x7f) << 7) |
+        (data[pos + 9] & 0x7f);
+      const hasFooter = (data[pos + 5] & 0x10) !== 0;
+      const skip = 10 + tagSize + (hasFooter ? 10 : 0);
+      if (skip > 10 && pos + skip <= data.length) {
+        pos += skip;
+        continue;
+      }
+    }
+
+    if (pos > data.length - 7) break;
+
+    if (data[pos] !== 0xff || (data[pos + 1] & 0xf0) !== 0xf0) {
+      pos++;
+      continue;
+    }
+
+    const protectionAbsent = data[pos + 1] & 0x01;
+    const headerLen = protectionAbsent ? 7 : 9;
+    const profileMinus1 = (data[pos + 2] >> 6) & 0x03;
+    const freqIdx = (data[pos + 2] >> 2) & 0x0f;
+    const channelConfig = ((data[pos + 2] & 0x01) << 2) | ((data[pos + 3] >> 6) & 0x03);
+    const frameLength =
+      ((data[pos + 3] & 0x03) << 11) |
+      (data[pos + 4] << 3) |
+      ((data[pos + 5] >> 5) & 0x07);
+
+    const sampleRate = ADTS_SAMPLE_RATES[freqIdx];
+    if (!sampleRate || frameLength < headerLen || frameLength > 8192 || pos + frameLength > data.length) {
+      pos++;
+      continue;
+    }
+
+    if (
+      pos + frameLength + 2 <= data.length &&
+      (data[pos + frameLength] !== 0xff || (data[pos + frameLength + 1] & 0xf0) !== 0xf0) &&
+      !(
+        pos + frameLength + 3 <= data.length &&
+        data[pos + frameLength] === 0x49 &&
+        data[pos + frameLength + 1] === 0x44 &&
+        data[pos + frameLength + 2] === 0x33
+      )
+    ) {
+      pos++;
+      continue;
+    }
+
+    const audioObjectType = profileMinus1 + 1;
+    if (!audioConfig) {
+      const effectiveChannels = channelConfig || 2;
+      audioConfig = {
+        audioObjectType,
+        freqIdx,
+        sampleRate,
+        channelConfig: effectiveChannels,
+        asc: new Uint8Array([
+          ((audioObjectType << 3) | (freqIdx >> 1)) & 0xff,
+          (((freqIdx & 1) << 7) | (effectiveChannels << 3)) & 0xff
+        ])
+      };
+    }
+
+    const rawFrame = new Uint8Array(data.subarray(pos + headerLen, pos + frameLength));
+    const pts90k = Math.round((totalFrames * 1024 * VIDEO_TIMESCALE) / sampleRate);
+    audioSamples.push({ data: rawFrame, pts90k, dts90k: pts90k });
+    totalFrames++;
+    pos += frameLength;
+  }
+
+  return { audioSamples, audioConfig };
+}
+
 // --- ISO-BMFF Box Writing Helpers ---
 
 function asciiBytes(str) {
@@ -1071,9 +1166,12 @@ export function transmuxTsToMp4(segmentsOrParts) {
     let partAudioSamples = demuxed.audioSamples;
     let partAudioConfig = demuxed.audioConfig;
 
-    // If separate audio TS parts were provided, demux the matching part
+    // If separate audio TS or raw ADTS AAC parts were provided, demux the matching part
     if (audioParts[pIdx] && audioParts[pIdx].chunks.length > 0) {
-      const demuxedAudio = demuxTsPart(audioParts[pIdx].chunks);
+      let demuxedAudio = demuxTsPart(audioParts[pIdx].chunks);
+      if (demuxedAudio.audioSamples.length === 0) {
+        demuxedAudio = demuxRawAdtsPart(audioParts[pIdx].chunks);
+      }
       if (demuxedAudio.audioSamples.length > 0) {
         partAudioSamples = demuxedAudio.audioSamples;
         partAudioConfig = demuxedAudio.audioConfig;
@@ -1163,7 +1261,10 @@ export function transmuxTsToMp4(segmentsOrParts) {
   for (let pIdx = videoParts.length; pIdx < audioParts.length; pIdx++) {
     const aPart = audioParts[pIdx];
     if (!aPart || aPart.chunks.length === 0) continue;
-    const demuxedAudio = demuxTsPart(aPart.chunks);
+    let demuxedAudio = demuxTsPart(aPart.chunks);
+    if (demuxedAudio.audioSamples.length === 0) {
+      demuxedAudio = demuxRawAdtsPart(aPart.chunks);
+    }
     if (!audioConfig && demuxedAudio.audioConfig) audioConfig = demuxedAudio.audioConfig;
     const sampleRate = (demuxedAudio.audioConfig || audioConfig)?.sampleRate || 48000;
     const aacFrameTicks90k = Math.round((1024 * VIDEO_TIMESCALE) / sampleRate);

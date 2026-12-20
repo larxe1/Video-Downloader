@@ -354,3 +354,42 @@ test('transmuxTsToMp4 throws a helpful Companion recommendation on HEVC-in-TS', 
     /HEVC.*Native FFmpeg Companion/i
   );
 });
+
+test('transmuxTsToMp4 muxes video-only TS parts with raw ID3-prefixed ADTS .aac audioParts', () => {
+  const videoOnly = buildSyntheticTsPart({ startPts: 0, frameCount: 3, includeAudio: false });
+
+  // Build an HLS RFC 8216 ID3v2.4 PRIV tag followed by 2 raw ADTS AAC frames
+  const owner = Buffer.from('com.apple.streaming.transportStreamTimestamp\0', 'ascii');
+  const framePayload = Buffer.concat([owner, Buffer.alloc(8)]);
+  const frameHeader = Buffer.alloc(10);
+  frameHeader.write('PRIV', 0, 'ascii');
+  frameHeader.writeUInt32BE(framePayload.length, 4);
+  const id3Body = Buffer.concat([frameHeader, framePayload]);
+  const id3Header = Buffer.alloc(10);
+  id3Header.write('ID3', 0, 'ascii');
+  id3Header[3] = 4;
+  id3Header[6] = (id3Body.length >> 21) & 0x7f;
+  id3Header[7] = (id3Body.length >> 14) & 0x7f;
+  id3Header[8] = (id3Body.length >> 7) & 0x7f;
+  id3Header[9] = id3Body.length & 0x7f;
+
+  const rawAdts = concatBytes([
+    new Uint8Array(id3Header),
+    new Uint8Array(id3Body),
+    makeAdtsAacFrame(16, 3, 2),
+    makeAdtsAacFrame(16, 3, 2)
+  ]);
+
+  const mp4 = transmuxTsToMp4({
+    parts: [{ chunks: [videoOnly] }],
+    audioParts: [{ chunks: [rawAdts] }]
+  });
+
+  const topBoxes = readBoxes(mp4);
+  assert.deepEqual(topBoxes.map((b) => b.type), ['ftyp', 'moov', 'mdat']);
+  const traks = findBoxesRecursive(mp4, 'trak', topBoxes[1].dataStart, topBoxes[1].dataEnd);
+  assert.equal(traks.length, 2, 'Raw ID3+ADTS audioParts must produce both video and audio tracks');
+  const audioStsd = findBoxesRecursive(mp4, 'stsd', traks[1].dataStart, traks[1].dataEnd)[0];
+  const audioStsdAscii = Buffer.from(mp4.subarray(audioStsd.dataStart, audioStsd.dataEnd)).toString('latin1');
+  assert.ok(audioStsdAscii.includes('mp4a') && audioStsdAscii.includes('esds'));
+});

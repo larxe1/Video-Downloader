@@ -1,12 +1,18 @@
 import { initDevReloader, setDevReloadEnabled } from './dev-reloader.js';
 import { parseMpd } from './dash-utils.js';
 import {
+  classifyHlsPlaylistRole,
   classifyMediaRequest,
+  cleanVideoTitle,
   estimateHlsBytes,
+  extractAudioBitrateHint,
   getDedupeKey,
+  getHlsAssetGroupKey,
   getNameFromUrl,
+  isGenericTitle,
   parseContentRangeTotal,
   parseM3u8,
+  reconcileHlsItems,
   sanitizeFilename,
   sanitizeThumbnailUrl
 } from './media-utils.js';
@@ -39,6 +45,8 @@ const DNR_RULE_ID_MIN = 10000;
 const DNR_RULE_ID_MAX = 19999;
 const MAX_HEADER_CACHE = 500;
 const MAX_PROBED_URLS = 500;
+const MAX_HLS_RELATION_CACHE = 500;
+const MAX_HLS_AUDIO_GROUPS = 200;
 
 // In-tick promise chain to serialize chrome.storage.session updates without losing concurrent events.
 // Never caches state across service worker restarts — every operation reads fresh from chrome.storage.
@@ -58,6 +66,10 @@ const requestHeadersByTabHost = new Map();
 const requestHeadersByHost = new Map();
 const tabLatestHeaders = new Map();
 
+// Bounded in-memory HLS master->child & sibling audio caches (survives SPA clearTabMedia)
+const knownHlsChildren = new Map();
+const knownHlsAudioByGroup = new Map();
+
 let cachedCompanionStatus = null;
 let nextDnrRuleId = DNR_RULE_ID_MIN;
 const activeDnrRuleIds = new Set();
@@ -72,6 +84,56 @@ function setBoundedMap(map, key, value, maxSize = MAX_HEADER_CACHE) {
     map.delete(oldest);
   }
   map.set(key, value);
+}
+
+function recordHlsAudioCandidate(url) {
+  const groupKey = getHlsAssetGroupKey(url);
+  if (!groupKey) return;
+  const bitrate = extractAudioBitrateHint(url);
+  const existing = knownHlsAudioByGroup.get(groupKey);
+  if (!existing || bitrate >= existing.bitrate) {
+    setBoundedMap(
+      knownHlsAudioByGroup,
+      groupKey,
+      { url, bitrate, dedupeKey: getDedupeKey(url) },
+      MAX_HLS_AUDIO_GROUPS
+    );
+  }
+}
+
+function recordMasterHlsRelations(masterUrl, parsed) {
+  if (!masterUrl || !parsed || parsed.type !== 'master') return {};
+  const masterDedupeKey = getDedupeKey(masterUrl);
+  const relationsPatch = {};
+
+  for (const track of parsed.audioTracks || []) {
+    if (!track?.uri) continue;
+    const childKey = getDedupeKey(track.uri);
+    const entry = {
+      masterDedupeKey,
+      masterUrl,
+      role: 'audio',
+      audioUri: track.uri
+    };
+    setBoundedMap(knownHlsChildren, childKey, entry, MAX_HLS_RELATION_CACHE);
+    relationsPatch[childKey] = entry;
+    recordHlsAudioCandidate(track.uri);
+  }
+
+  for (const variant of parsed.variants || []) {
+    if (!variant?.url) continue;
+    const childKey = getDedupeKey(variant.url);
+    const entry = {
+      masterDedupeKey,
+      masterUrl,
+      role: 'video',
+      audioUri: variant.audioUri || null
+    };
+    setBoundedMap(knownHlsChildren, childKey, entry, MAX_HLS_RELATION_CACHE);
+    relationsPatch[childKey] = entry;
+  }
+
+  return relationsPatch;
 }
 
 function getHeader(headers, name) {
@@ -327,16 +389,30 @@ async function getSettings() {
   };
 }
 
-function sanitizeActiveMeta(meta) {
+function chooseBetterTitle(incoming, existing, pageUrl = '') {
+  const cleanIncoming = cleanVideoTitle(incoming, { pageUrl });
+  const cleanExisting = cleanVideoTitle(existing, { pageUrl });
+  const incomingUsable = Boolean(cleanIncoming) && !isGenericTitle(cleanIncoming);
+  const existingUsable = Boolean(cleanExisting) && !isGenericTitle(cleanExisting);
+
+  if (incomingUsable) return cleanIncoming;
+  if (existingUsable) return cleanExisting;
+  return cleanIncoming || cleanExisting || '';
+}
+
+function sanitizeActiveMeta(meta, pageUrl = '') {
   if (!meta || typeof meta !== 'object') return null;
+  const cleanedTitle = meta.title ? cleanVideoTitle(meta.title, { pageUrl }) : '';
   return {
     ...meta,
+    ...(cleanedTitle ? { title: cleanedTitle } : { title: '' }),
     poster: sanitizeThumbnailUrl(meta.poster),
     frameThumbnail: sanitizeThumbnailUrl(meta.frameThumbnail)
   };
 }
 
 function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '') {
+  const title = chooseBetterTitle(videoInfo?.title, pageTitle, tabUrl);
   const classified = classifyMediaRequest({
     url: videoInfo.url,
     contentType: videoInfo.mimeType || ''
@@ -358,7 +434,7 @@ function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '') {
       isPlaying: Boolean(videoInfo.isPlaying),
       poster: sanitizeThumbnailUrl(videoInfo.poster),
       frameThumbnail: sanitizeThumbnailUrl(videoInfo.frameThumbnail),
-      title: pageTitle || '',
+      title,
       referer: tabUrl || '',
       origin: safeOriginFromUrl(tabUrl),
       source: 'dom',
@@ -386,7 +462,7 @@ function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '') {
     isPlaying: Boolean(videoInfo.isPlaying),
     poster: sanitizeThumbnailUrl(videoInfo.poster),
     frameThumbnail: sanitizeThumbnailUrl(videoInfo.frameThumbnail),
-    title: pageTitle || '',
+    title,
     referer: tabUrl || '',
     origin: safeOriginFromUrl(tabUrl),
     source: 'dom',
@@ -395,7 +471,16 @@ function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '') {
   };
 }
 
-function buildManifestMediaItem({ url, kind, mimeType, pageTitle, referer, source = 'page-hook' }) {
+function buildManifestMediaItem({
+  url,
+  kind,
+  mimeType,
+  pageTitle,
+  activeTitle = '',
+  referer,
+  source = 'page-hook'
+}) {
+  const title = chooseBetterTitle(activeTitle, pageTitle, referer);
   const classified = classifyMediaRequest({ url, contentType: mimeType || '' });
   const resolvedKind =
     kind === 'dash' || classified?.kind === 'dash'
@@ -416,7 +501,7 @@ function buildManifestMediaItem({ url, kind, mimeType, pageTitle, referer, sourc
     formatLabel: resolvedKind === 'dash' ? 'DASH' : 'HLS',
     mimeType: resolvedMime,
     sizeBytes: null,
-    title: pageTitle || '',
+    title,
     referer: referer || '',
     origin: safeOriginFromUrl(referer),
     source,
@@ -425,7 +510,8 @@ function buildManifestMediaItem({ url, kind, mimeType, pageTitle, referer, sourc
   };
 }
 
-function buildMseMediaItem(stream, pageTitle, frameId = 0, tabUrl = '') {
+function buildMseMediaItem(stream, pageTitle, frameId = 0, tabUrl = '', activeTitle = '') {
+  const title = chooseBetterTitle(activeTitle, pageTitle, tabUrl);
   const dedupeKey = `mse:${frameId}:${stream.streamId}`;
   return {
     id: `mse_${stream.streamId}_${frameId}`,
@@ -443,7 +529,7 @@ function buildMseMediaItem(stream, pageTitle, frameId = 0, tabUrl = '') {
     videoMime: stream.videoMime || '',
     audioMime: stream.audioMime || '',
     startedAtZero: Boolean(stream.startedAtZero),
-    title: pageTitle || '',
+    title,
     source: 'mse',
     unclassifiedDom: false,
     detectedAt: Date.now()
@@ -498,7 +584,16 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
     const key = String(tabId);
     let list = Array.isArray(allMedia[key]) ? [...allMedia[key]] : [];
 
-    for (const item of newItems) {
+    for (const rawItem of newItems) {
+      let item = rawItem;
+      if (item?.kind === 'hls' && item.url && !item.isMasterPlaylist && !item.hlsRole) {
+        const inferredRole = classifyHlsPlaylistRole(item.url);
+        if (inferredRole === 'audio') {
+          recordHlsAudioCandidate(item.url);
+          item = { ...item, hlsRole: 'audio' };
+        }
+      }
+
       const existingIdx = list.findIndex((x) => x.dedupeKey === item.dedupeKey);
       if (existingIdx >= 0) {
         const prev = list[existingIdx];
@@ -514,7 +609,7 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
           mimeType: preserveType ? prev.mimeType : (item.mimeType || prev.mimeType),
           source: preserveType ? prev.source : (item.source || prev.source),
           unclassifiedDom: preserveType ? false : Boolean(item.unclassifiedDom),
-          title: item.title || prev.title,
+          title: chooseBetterTitle(item.title, prev.title, item.referer || prev.referer || ''),
           referer: item.referer || prev.referer || '',
           origin: item.origin || prev.origin || '',
           sizeBytes: item.sizeBytes ?? prev.sizeBytes,
@@ -525,6 +620,8 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
           isPlaying: item.isPlaying ?? prev.isPlaying,
           isLive: item.isLive ?? prev.isLive ?? false,
           drmProtected: typeof item.drmProtected === 'boolean' ? item.drmProtected : (prev.drmProtected ?? false),
+          isMasterPlaylist: typeof item.isMasterPlaylist === 'boolean' ? item.isMasterPlaylist : prev.isMasterPlaylist,
+          hlsRole: item.hlsRole || prev.hlsRole,
           hasSeparateAudio: typeof item.hasSeparateAudio === 'boolean' ? item.hasSeparateAudio : prev.hasSeparateAudio,
           audioUrl: item.audioUrl !== undefined ? item.audioUrl : prev.audioUrl,
           poster: sanitizeThumbnailUrl(item.poster) || prev.poster || null,
@@ -534,6 +631,7 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
       } else {
         list.unshift({
           ...item,
+          title: cleanVideoTitle(item.title, { pageUrl: item.referer || '' }),
           estimatedSizeBytes: item.estimatedSizeBytes ?? null,
           isLive: item.isLive ?? false,
           drmProtected: Boolean(item.drmProtected),
@@ -543,12 +641,56 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
       }
     }
 
+    const prevMeta = allMeta[key] || {};
+    const pageUrlForTitles = metaPatch?.lastMainUrl || prevMeta.lastMainUrl || '';
+    const activeCleanTitle = cleanVideoTitle(metaPatch?.activeMeta?.title || '', {
+      pageUrl: pageUrlForTitles
+    });
+    if (activeCleanTitle && !isGenericTitle(activeCleanTitle)) {
+      list = list.map((existing) => {
+        if (!existing.title || isGenericTitle(existing.title)) {
+          return { ...existing, title: activeCleanTitle };
+        }
+        return existing;
+      });
+    }
+
+    let mergedHlsRelations = prevMeta.hlsRelations && typeof prevMeta.hlsRelations === 'object'
+      ? { ...prevMeta.hlsRelations }
+      : {};
+    if (metaPatch?.hlsRelations && typeof metaPatch.hlsRelations === 'object') {
+      mergedHlsRelations = { ...mergedHlsRelations, ...metaPatch.hlsRelations };
+      const relKeys = Object.keys(mergedHlsRelations);
+      if (relKeys.length > MAX_HLS_AUDIO_GROUPS) {
+        const trimmed = {};
+        for (const rk of relKeys.slice(-MAX_HLS_AUDIO_GROUPS)) {
+          trimmed[rk] = mergedHlsRelations[rk];
+        }
+        mergedHlsRelations = trimmed;
+      }
+    }
+
+    const combinedRelations = { ...mergedHlsRelations };
+    for (const [rk, rv] of knownHlsChildren.entries()) {
+      combinedRelations[rk] = rv;
+    }
+
+    list = reconcileHlsItems(list, combinedRelations, knownHlsAudioByGroup);
     list = retainTopMediaItems(list, MAX_ITEMS_PER_TAB);
     allMedia[key] = list;
 
     if (metaPatch) {
-      const prevMeta = allMeta[key] || {};
       const nextMeta = { ...prevMeta, ...metaPatch };
+      if ('pageTitle' in metaPatch) {
+        nextMeta.pageTitle = chooseBetterTitle(
+          metaPatch.pageTitle,
+          prevMeta.pageTitle,
+          pageUrlForTitles
+        );
+      }
+      if (Object.keys(mergedHlsRelations).length > 0) {
+        nextMeta.hlsRelations = mergedHlsRelations;
+      }
 
       if (prevMeta.activeMeta || metaPatch.activeMeta) {
         const prevActive = prevMeta.activeMeta || {};
@@ -556,6 +698,7 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
         nextMeta.activeMeta = {
           ...prevActive,
           ...nextActive,
+          title: chooseBetterTitle(nextActive.title, prevActive.title, pageUrlForTitles),
           poster:
             sanitizeThumbnailUrl(nextActive.poster) ||
             sanitizeThumbnailUrl(prevActive.poster) ||
@@ -682,12 +825,11 @@ async function updateDownloadJob(jobId, patch) {
 // --- Native Messaging Client (FFmpeg Companion) ---
 
 async function checkCompanionStatus(forceRefresh = false) {
-  if (
-    !forceRefresh &&
-    cachedCompanionStatus &&
-    Date.now() - cachedCompanionStatus.checkedAt < 8000
-  ) {
-    return cachedCompanionStatus.status;
+  if (!forceRefresh && cachedCompanionStatus) {
+    const cacheTtlMs = cachedCompanionStatus.status?.connected ? 8000 : 1500;
+    if (Date.now() - cachedCompanionStatus.checkedAt < cacheTtlMs) {
+      return cachedCompanionStatus.status;
+    }
   }
 
   if (!chrome.runtime?.connectNative) {
@@ -714,7 +856,7 @@ async function checkCompanionStatus(forceRefresh = false) {
 
     const timer = setTimeout(() => {
       finish({ connected: false, error: 'FFmpeg Companion check timed out.' });
-    }, 2500);
+    }, 6000);
 
     try {
       port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
@@ -884,7 +1026,9 @@ async function startCompanionJob({
         outputPath: msg.outputPath,
         bytesDownloaded: msg.byteLength,
         progress: 100,
-        note: 'Faststart MP4 (FFmpeg)',
+        note: result.warnings.length > 0
+          ? `Faststart MP4 (FFmpeg) — ${result.warnings[0]}`
+          : 'Faststart MP4 (FFmpeg)',
         error: null
       }).catch(() => {});
       cleanupJobDnrRule(jobId).catch(() => {});
@@ -1183,6 +1327,7 @@ async function probeHlsMetadata(url, headers = null) {
       if (!parsed) return null;
 
       if (parsed.type === 'master' && parsed.variants.length > 0) {
+        const hlsRelations = recordMasterHlsRelations(url, parsed);
         const top = parsed.variants[0];
         let estimatedSizeBytes = null;
         let duration;
@@ -1210,6 +1355,8 @@ async function probeHlsMetadata(url, headers = null) {
           duration,
           isLive,
           drmProtected,
+          isMasterPlaylist: true,
+          hlsRelations,
           hasSeparateAudio: Boolean(top.hasSeparateAudio),
           audioUrl: top.audioUri || null,
           width: top.width || undefined,
@@ -1218,6 +1365,11 @@ async function probeHlsMetadata(url, headers = null) {
       }
 
       if (parsed.type === 'media') {
+        const hlsRole = classifyHlsPlaylistRole(url, parsed);
+        if (hlsRole === 'audio') {
+          recordHlsAudioCandidate(url);
+        }
+
         const isLive = Boolean(parsed.isLive);
         let estimatedSizeBytes = null;
         const duration = !isLive && parsed.totalDuration > 0 ? parsed.totalDuration : undefined;
@@ -1241,6 +1393,8 @@ async function probeHlsMetadata(url, headers = null) {
           estimatedSizeBytes,
           duration,
           isLive,
+          isMasterPlaylist: false,
+          hlsRole,
           drmProtected: Boolean(parsed.drmProtected)
         };
       }
@@ -1265,6 +1419,7 @@ async function inspectHlsVariants(url, tabId = -1) {
       const parsed = parseM3u8(text, res.url || url);
 
       if (parsed.type === 'master' && parsed.variants.length > 0) {
+        recordMasterHlsRelations(url, parsed);
         let totalDuration = 0;
         let isLive = false;
         let drmProtected = false;
@@ -1391,21 +1546,29 @@ async function enrichItemSize(tabId, item) {
         meta.isLive !== undefined ||
         meta.width !== undefined ||
         meta.height !== undefined ||
+        typeof meta.isMasterPlaylist === 'boolean' ||
+        Boolean(meta.hlsRole) ||
         typeof meta.drmProtected === 'boolean';
       if (hasInfo) {
-        await upsertTabMedia(tabId, [
-          {
-            ...workingItem,
-            estimatedSizeBytes: meta.estimatedSizeBytes ?? null,
-            duration: meta.duration,
-            isLive: meta.isLive ?? false,
-            drmProtected: Boolean(meta.drmProtected),
-            hasSeparateAudio: Boolean(meta.hasSeparateAudio),
-            audioUrl: meta.audioUrl ?? null,
-            width: meta.width,
-            height: meta.height
-          }
-        ]);
+        await upsertTabMedia(
+          tabId,
+          [
+            {
+              ...workingItem,
+              estimatedSizeBytes: meta.estimatedSizeBytes ?? null,
+              duration: meta.duration,
+              isLive: meta.isLive ?? false,
+              drmProtected: Boolean(meta.drmProtected),
+              isMasterPlaylist: meta.isMasterPlaylist,
+              hlsRole: meta.hlsRole,
+              hasSeparateAudio: Boolean(meta.hasSeparateAudio),
+              audioUrl: meta.audioUrl ?? null,
+              width: meta.width,
+              height: meta.height
+            }
+          ],
+          meta.hlsRelations ? { hlsRelations: meta.hlsRelations } : null
+        );
       }
       return;
     }
@@ -1436,8 +1599,9 @@ async function enrichItemSize(tabId, item) {
 
 async function startDirectDownload({ url, title, ext, tabId }) {
   const settings = await getSettings();
+  const cleanedTitle = cleanVideoTitle(title, { pageUrl: url }) || getNameFromUrl(url);
   const filename = sanitizeFilename(
-    title || getNameFromUrl(url),
+    cleanedTitle,
     ext || 'mp4',
     settings.subfolder
   );
@@ -1471,15 +1635,37 @@ async function startDirectDownload({ url, title, ext, tabId }) {
 
 async function startHlsDownload({ url, audioUrl = null, title, qualityLabel, tabId = -1 }) {
   const settings = await getSettings();
+  const cleanedTitle = cleanVideoTitle(title, { pageUrl: url }) || getNameFromUrl(url);
   const label = qualityLabel
-    ? `${title || getNameFromUrl(url)} (${qualityLabel})`
-    : title || getNameFromUrl(url);
+    ? `${cleanedTitle} (${qualityLabel})`
+    : cleanedTitle;
   const baseFilename = sanitizeFilename(label, 'mp4', settings.subfolder);
   const jobId = `hls_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-  const companion = await checkCompanionStatus();
+  let resolvedAudioUrl = audioUrl || null;
+  if (!resolvedAudioUrl) {
+    const childKey = getDedupeKey(url);
+    resolvedAudioUrl = knownHlsChildren.get(childKey)?.audioUri || null;
+    if (!resolvedAudioUrl && typeof tabId === 'number' && tabId >= 0) {
+      try {
+        const metaData = await chrome.storage.session.get({ [STORAGE_KEYS.TAB_META]: {} });
+        resolvedAudioUrl = metaData[STORAGE_KEYS.TAB_META]?.[String(tabId)]?.hlsRelations?.[childKey]?.audioUri || null;
+      } catch {
+        // Ignore storage fallback error
+      }
+    }
+    if (!resolvedAudioUrl) {
+      const groupKey = getHlsAssetGroupKey(url);
+      resolvedAudioUrl = (groupKey && knownHlsAudioByGroup.get(groupKey)?.url) || null;
+    }
+  }
+
+  let companion = await checkCompanionStatus();
+  if (!companion.connected) {
+    companion = await checkCompanionStatus(true);
+  }
   const headers = await resolveRequestHeaders(url, typeof tabId === 'number' ? tabId : -1);
-  await registerJobDnrRule(jobId, headers, { urls: [url, audioUrl].filter(Boolean), allowAnyDomain: true });
+  await registerJobDnrRule(jobId, headers, { urls: [url, resolvedAudioUrl].filter(Boolean), allowAnyDomain: true });
 
   await updateDownloadJob(jobId, {
     id: jobId,
@@ -1499,7 +1685,7 @@ async function startHlsDownload({ url, audioUrl = null, title, qualityLabel, tab
       type: 'OFFSCREEN_DOWNLOAD_HLS',
       jobId,
       url,
-      audioUrl: audioUrl || null,
+      audioUrl: resolvedAudioUrl,
       baseFilename,
       useNativeCompanion: Boolean(companion.connected),
       subfolder: settings.subfolder || ''
@@ -1525,13 +1711,17 @@ async function startDashDownload({
   tabId = -1
 }) {
   const settings = await getSettings();
+  const cleanedTitle = cleanVideoTitle(title, { pageUrl: url }) || getNameFromUrl(url);
   const label = qualityLabel
-    ? `${title || getNameFromUrl(url)} (${qualityLabel})`
-    : title || getNameFromUrl(url);
+    ? `${cleanedTitle} (${qualityLabel})`
+    : cleanedTitle;
   const baseFilename = sanitizeFilename(label, 'mp4', settings.subfolder);
   const jobId = `dash_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-  const companion = await checkCompanionStatus();
+  let companion = await checkCompanionStatus();
+  if (!companion.connected) {
+    companion = await checkCompanionStatus(true);
+  }
   const headers = await resolveRequestHeaders(url, typeof tabId === 'number' ? tabId : -1);
   await registerJobDnrRule(jobId, headers, { urls: [url], allowAnyDomain: true });
 
@@ -1596,7 +1786,8 @@ async function startMseDownload({ tabId, frameId, streamId, title }) {
   const audioContainer = hasAudio ? (/webm/i.test(audioMime) ? 'webm' : 'm4a') : undefined;
 
   const settings = await getSettings();
-  const leafFilename = sanitizeFilename(title || item?.title || 'mse_video', 'mp4', '');
+  const cleanedTitle = cleanVideoTitle(title || item?.title, { pageUrl: item?.url || '' }) || 'mse_video';
+  const leafFilename = sanitizeFilename(cleanedTitle, 'mp4', '');
   const displayFilename = settings.subfolder ? `${settings.subfolder}/${leafFilename}` : leafFilename;
   const jobId = `mse_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -1748,7 +1939,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   clearTabMedia(tabId).catch(() => {});
 });
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  const activeUrl = changeInfo.url || tab?.url || '';
   if (changeInfo.url) {
     const data = await chrome.storage.session.get({ [STORAGE_KEYS.TAB_META]: {} });
     const prevUrl = data[STORAGE_KEYS.TAB_META]?.[String(tabId)]?.lastMainUrl;
@@ -1758,6 +1950,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
     if (prevBase !== nextBase) {
       await clearTabMedia(tabId);
       await upsertTabMedia(tabId, [], { lastMainUrl: changeInfo.url });
+    }
+  }
+
+  if (changeInfo.title) {
+    const cleanTitle = cleanVideoTitle(changeInfo.title, { pageUrl: activeUrl });
+    if (cleanTitle && !isGenericTitle(cleanTitle)) {
+      await upsertTabMedia(tabId, [], { pageTitle: cleanTitle });
     }
   }
 });
@@ -1816,6 +2015,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const payload = message.payload || {};
         const frameId = sender.frameId ?? 0;
         const tabUrl = sender.tab?.url || payload.pageUrl || '';
+        const activeTitle = payload.activeMeta?.title || '';
 
         const items = [
           ...(payload.videos || []).map((v) => buildDomMediaItem(v, payload.pageTitle, tabUrl)),
@@ -1825,12 +2025,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               kind: m.kind,
               mimeType: m.mimeType,
               pageTitle: payload.pageTitle || '',
+              activeTitle,
               referer: tabUrl,
               source: 'page-hook'
             })
           ),
           ...(payload.hasActiveDrm ? [] : (payload.mseStreams || [])).map((s) =>
-            buildMseMediaItem(s, payload.pageTitle || '', frameId, tabUrl)
+            buildMseMediaItem(s, payload.pageTitle || '', frameId, tabUrl, activeTitle)
           )
         ];
 
@@ -1839,9 +2040,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         const metaPatch = {
-          pageTitle: payload.pageTitle || '',
+          pageTitle: cleanVideoTitle(payload.pageTitle || '', { pageUrl: tabUrl }),
           pageThumbnail: sanitizeThumbnailUrl(payload.pageThumbnail),
-          activeMeta: sanitizeActiveMeta(payload.activeMeta),
+          activeMeta: sanitizeActiveMeta(payload.activeMeta, tabUrl),
           lastMainUrl: sender.tab?.url || undefined
         };
 
@@ -1884,6 +2085,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           kind: payload.kind,
           mimeType: payload.mimeType,
           pageTitle: payload.pageTitle || '',
+          activeTitle: payload.activeTitle || '',
           referer,
           source: 'page-hook'
         });
@@ -1930,7 +2132,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           payload.stream,
           payload.pageTitle || '',
           frameId,
-          sender.tab?.url || ''
+          sender.tab?.url || '',
+          payload.activeTitle || ''
         );
         await upsertTabMedia(tabId, [item]);
         sendResponse({ ok: true });
@@ -2003,7 +2206,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (!p) continue;
             const frameId = frame.frameId ?? 0;
 
-            if (p.pageTitle && !mergedMeta.pageTitle) mergedMeta.pageTitle = p.pageTitle;
+            const cleanedPageTitle = cleanVideoTitle(p.pageTitle || '', { pageUrl: tabUrl });
+            if (cleanedPageTitle && (!mergedMeta.pageTitle || isGenericTitle(mergedMeta.pageTitle))) {
+              mergedMeta.pageTitle = chooseBetterTitle(cleanedPageTitle, mergedMeta.pageTitle, tabUrl);
+            }
             const cleanPageThumbnail = sanitizeThumbnailUrl(p.pageThumbnail);
             if (cleanPageThumbnail && !mergedMeta.pageThumbnail) {
               mergedMeta.pageThumbnail = cleanPageThumbnail;
@@ -2016,12 +2222,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               }
             }
             if (p.activeMeta) {
-              const cleanActive = sanitizeActiveMeta(p.activeMeta);
+              const cleanActive = sanitizeActiveMeta(p.activeMeta, tabUrl);
               if (!mergedMeta.activeMeta) {
                 mergedMeta.activeMeta = cleanActive;
               } else if (cleanActive) {
                 mergedMeta.activeMeta = {
                   ...mergedMeta.activeMeta,
+                  title: chooseBetterTitle(cleanActive.title, mergedMeta.activeMeta.title, tabUrl),
                   poster: mergedMeta.activeMeta.poster || cleanActive.poster || null,
                   frameThumbnail:
                     mergedMeta.activeMeta.frameThumbnail || cleanActive.frameThumbnail || null
@@ -2029,6 +2236,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               }
             }
 
+            const frameActiveTitle = p.activeMeta?.title || '';
             for (const v of p.videos || []) {
               mergedItems.push(buildDomMediaItem(v, p.pageTitle, tabUrl));
             }
@@ -2039,6 +2247,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   kind: m.kind,
                   mimeType: m.mimeType,
                   pageTitle: p.pageTitle || '',
+                  activeTitle: frameActiveTitle,
                   referer: tabUrl,
                   source: 'page-hook'
                 })
@@ -2048,7 +2257,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               await removeMseItemsForFrame(tabId, frameId);
             } else {
               for (const s of p.mseStreams || []) {
-                mergedItems.push(buildMseMediaItem(s, p.pageTitle || '', frameId, tabUrl));
+                mergedItems.push(
+                  buildMseMediaItem(s, p.pageTitle || '', frameId, tabUrl, frameActiveTitle)
+                );
               }
             }
           }

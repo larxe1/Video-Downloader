@@ -30,7 +30,7 @@ const INVALID_WIN_FILENAME_CHARS_GLOBAL_RE = /[<>:"|?*]/g;
 const MP4_COMPATIBLE_VIDEO_CODECS = new Set(['h264', 'hevc', 'av1', 'mp4v', 'mpeg4']);
 const MP4_COMPATIBLE_AUDIO_CODECS = new Set(['aac', 'mp3', 'ac3', 'eac3', 'alac']);
 const VALID_VIDEO_CONTAINERS = new Set(['ts', 'mp4', 'webm']);
-const VALID_AUDIO_CONTAINERS = new Set(['ts', 'mp4', 'm4a', 'webm']);
+const VALID_AUDIO_CONTAINERS = new Set(['ts', 'mp4', 'm4a', 'webm', 'aac']);
 
 /**
  * Encode an object into Chrome Native Messaging 4-byte LE uint32 length-prefixed JSON bytes.
@@ -125,6 +125,9 @@ export function findBinary(baseName, hostDir = HOST_DIR) {
   return null;
 }
 
+const ffmpegVersionCache = new Map();
+let cachedDownloadsDir = null;
+
 /**
  * Query ffmpeg -version for display in the extension popup.
  * @param {string|null} ffmpegPath
@@ -132,14 +135,20 @@ export function findBinary(baseName, hostDir = HOST_DIR) {
  */
 export async function getFfmpegVersion(ffmpegPath) {
   if (!ffmpegPath) return null;
+  if (ffmpegVersionCache.has(ffmpegPath)) {
+    return ffmpegVersionCache.get(ffmpegPath);
+  }
   try {
     const { stdout } = await execFileAsync(ffmpegPath, ['-version'], {
-      timeout: 5000,
+      timeout: 2000,
       windowsHide: true,
       maxBuffer: 512 * 1024
     });
-    const firstLine = String(stdout || '').split(/\r?\n/)[0]?.trim();
-    return firstLine || null;
+    const firstLine = String(stdout || '').split(/\r?\n/)[0]?.trim() || null;
+    if (firstLine) {
+      ffmpegVersionCache.set(ffmpegPath, firstLine);
+    }
+    return firstLine;
   } catch {
     return null;
   }
@@ -153,6 +162,10 @@ export async function getFfmpegVersion(ffmpegPath) {
 export async function resolveDownloadsDir() {
   if (process.env.FVD_DOWNLOADS_DIR && process.env.FVD_DOWNLOADS_DIR.trim()) {
     return path.resolve(process.env.FVD_DOWNLOADS_DIR.trim());
+  }
+
+  if (cachedDownloadsDir) {
+    return cachedDownloadsDir;
   }
 
   if (process.platform === 'win32') {
@@ -173,7 +186,8 @@ export async function resolveDownloadsDir() {
           return process.env[name] || process.env[name.toUpperCase()] || `%${name}%`;
         });
         if (path.isAbsolute(expanded) && !expanded.includes('%')) {
-          return path.resolve(expanded);
+          cachedDownloadsDir = path.resolve(expanded);
+          return cachedDownloadsDir;
         }
       }
     } catch {
@@ -182,7 +196,8 @@ export async function resolveDownloadsDir() {
   }
 
   const home = process.env.USERPROFILE || os.homedir();
-  return path.resolve(path.join(home, 'Downloads'));
+  cachedDownloadsDir = path.resolve(path.join(home, 'Downloads'));
+  return cachedDownloadsDir;
 }
 
 /**
@@ -378,7 +393,10 @@ export function buildFfmpegArgs({ videoInput, audioInput = null, outputPath, for
   const args = ['-hide_banner', '-loglevel', 'error', '-y'];
 
   const appendInput = (inp) => {
-    args.push('-fflags', '+genpts+discardcorrupt');
+    const fflags = (inp.container === 'ts' || inp.container === 'aac')
+      ? '+genpts+discardcorrupt'
+      : '+discardcorrupt';
+    args.push('-fflags', fflags);
     if (inp.isConcatList) {
       args.push('-f', 'concat', '-safe', '0');
     }
@@ -432,8 +450,8 @@ export function buildFfmpegArgs({ videoInput, audioInput = null, outputPath, for
     const aCodec = String(activeAudioStream.codec_name || '').toLowerCase();
     if (MP4_COMPATIBLE_AUDIO_CODECS.has(aCodec)) {
       args.push('-c:a', 'copy');
-      // CRITICAL: Apply aac_adtstoasc ONLY when input container is 'ts' AND ffprobe confirms audio is 'aac'
-      if (activeAudioContainer === 'ts' && aCodec === 'aac') {
+      // CRITICAL: Apply aac_adtstoasc ONLY when input container is 'ts' or 'aac' AND ffprobe confirms audio is 'aac'
+      if ((activeAudioContainer === 'ts' || activeAudioContainer === 'aac') && aCodec === 'aac') {
         args.push('-bsf:a', 'aac_adtstoasc');
       }
     } else {
@@ -441,6 +459,9 @@ export function buildFfmpegArgs({ videoInput, audioInput = null, outputPath, for
       warnings.push(`Transcoded non-MP4 audio codec (${aCodec || 'unknown'}) to AAC.`);
     }
   } else {
+    if (audioInput && !separateAudioStream) {
+      warnings.push('Separate audio track contained no recognizable audio stream; saved video track only.');
+    }
     args.push('-an');
   }
 
@@ -526,15 +547,18 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
   const probeFile = async (job, ffprobePath, filePath) => {
     const { stdout } = await spawnTracked(job, ffprobePath, [
       '-v', 'error',
-      '-show_entries', 'stream=codec_type,codec_name,width,height,sample_rate,channels',
+      '-show_entries', 'stream=codec_type,codec_name,width,height,sample_rate,channels,duration:format=duration,start_time',
       '-of', 'json',
       filePath
     ]);
     try {
       const parsed = JSON.parse(stdout || '{}');
-      return { streams: Array.isArray(parsed.streams) ? parsed.streams : [] };
+      return {
+        streams: Array.isArray(parsed.streams) ? parsed.streams : [],
+        format: parsed.format && typeof parsed.format === 'object' ? parsed.format : {}
+      };
     } catch {
-      return { streams: [] };
+      return { streams: [], format: {} };
     }
   };
 
@@ -612,8 +636,11 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
     warnings.push(`Normalized ${sortedParts.length} ${track} discontinuity parts with differing stream parameters.`);
     const mergedPath = path.join(job.tempDir, `merged_${track}.mp4`);
     const filterArgs = ['-hide_banner', '-loglevel', 'error', '-y'];
+    const concatFflags = (container === 'ts' || container === 'aac')
+      ? '+genpts+discardcorrupt'
+      : '+discardcorrupt';
     for (const p of sortedParts) {
-      filterArgs.push('-fflags', '+genpts+discardcorrupt', '-i', p.filePath);
+      filterArgs.push('-fflags', concatFflags, '-i', p.filePath);
     }
 
     const hasV = Boolean(firstVideo);
@@ -869,15 +896,16 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
           });
           warnings.push(...firstAttempt.warnings);
 
-          try {
-            await spawnTracked(job, ffmpegPath, firstAttempt.args);
-          } catch (err) {
-            if (job.cancelled) return;
-            if (!firstAttempt.videoCopyUsed) {
-              throw err;
-            }
-            // Retry with H.264 video transcode when stream copy fails
+          let retried = false;
+          let usedVideoCopy = firstAttempt.videoCopyUsed;
+
+          const runTranscodeRetry = async (reasonWarning) => {
+            retried = true;
+            usedVideoCopy = false;
             await fsp.rm(target.partPath, { force: true }).catch(() => {});
+            if (reasonWarning) {
+              warnings.push(reasonWarning);
+            }
             const retryAttempt = buildFfmpegArgs({
               videoInput,
               audioInput,
@@ -886,19 +914,56 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             });
             warnings.push(...retryAttempt.warnings);
             await spawnTracked(job, ffmpegPath, retryAttempt.args);
+          };
+
+          try {
+            await spawnTracked(job, ffmpegPath, firstAttempt.args);
+          } catch (err) {
+            if (job.cancelled) return;
+            if (!usedVideoCopy) {
+              throw err;
+            }
+            // Retry with H.264 video transcode when stream copy fails
+            await runTranscodeRetry(null);
           }
 
           if (job.cancelled) return;
+
+          let stat = await fsp.stat(target.partPath);
+          if (!stat || stat.size <= 0) {
+            throw new Error('FFmpeg produced an empty output file.');
+          }
+
+          if (!retried && usedVideoCopy) {
+            const outProbe = await probeFile(job, ffprobePath, target.partPath);
+            if (job.cancelled) return;
+            const fmtDur = Number(outProbe.format?.duration);
+            const vidStream = outProbe.streams.find((s) => s.codec_type === 'video');
+            const vidDur = Number(vidStream?.duration);
+            const dur = Number.isFinite(fmtDur) && fmtDur > 0
+              ? fmtDur
+              : (Number.isFinite(vidDur) && vidDur > 0 ? vidDur : 0);
+            const inputHadVideo = (videoInput.probe?.streams || []).some((s) => s.codec_type === 'video');
+
+            if (!(dur > 0) || (inputHadVideo && !vidStream)) {
+              const reason = !(dur > 0)
+                ? 'invalid or zero duration'
+                : 'missing video stream';
+              await runTranscodeRetry(
+                `Stream-copied output failed verification (${reason}); retrying with H.264 re-encode.`
+              );
+              if (job.cancelled) return;
+              stat = await fsp.stat(target.partPath);
+              if (!stat || stat.size <= 0) {
+                throw new Error('FFmpeg produced an empty output file.');
+              }
+            }
+          }
 
           // Re-check collision immediately before atomic rename
           if (fs.existsSync(target.finalPath)) {
             const refreshed = resolveCollisionPath(job.targetDir, job.requestedFilename);
             target = { ...target, finalPath: refreshed.finalPath, finalFilename: refreshed.finalFilename };
-          }
-
-          const stat = await fsp.stat(target.partPath);
-          if (!stat || stat.size <= 0) {
-            throw new Error('FFmpeg produced an empty output file.');
           }
 
           await fsp.rename(target.partPath, target.finalPath);

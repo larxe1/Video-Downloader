@@ -1,6 +1,7 @@
 import { parseM3u8 } from '../background/media-utils.js';
 import { parseMpd } from '../background/dash-utils.js';
 import { transmuxTsToMp4 } from './ts-to-mp4.js';
+import { defragmentFmp4ToMp4, isNonFragmentedMp4 } from './fmp4-to-mp4.js';
 
 const activeJobs = new Map();
 const activeBlobUrls = new Map();
@@ -463,6 +464,17 @@ async function runHlsDownload({
     }
 
     const hasSeparateAudio = Boolean(audioPlaylist && audioPlaylist.segments.length > 0);
+    if (!useNativeCompanion && hasSeparateAudio) {
+      const canPureJsMux =
+        (videoPlaylist.container === 'ts' && (audioPlaylist.container === 'ts' || audioPlaylist.container === 'aac')) ||
+        (videoPlaylist.container === 'mp4' && audioPlaylist.container === 'mp4');
+      if (!canPureJsMux) {
+        throw new Error(
+          'This video has a separate audio track in an unsupported container mix. Install or reconnect the FFmpeg Companion from the popup banner to download it with audio.'
+        );
+      }
+    }
+
     const totalSegments = videoPlaylist.segments.length + (hasSeparateAudio ? audioPlaylist.segments.length : 0);
 
     let completedSegments = 0;
@@ -502,7 +514,7 @@ async function runHlsDownload({
       const target = resolveCompanionTarget(baseFilename, subfolder);
       const videoContainer = videoPlaylist.container === 'mp4' ? 'mp4' : 'ts';
       const audioContainer = hasSeparateAudio
-        ? (audioPlaylist.container === 'mp4' ? 'mp4' : 'ts')
+        ? (audioPlaylist.container === 'mp4' ? 'mp4' : (audioPlaylist.container === 'aac' ? 'aac' : 'ts'))
         : undefined;
 
       const startRes = await chrome.runtime.sendMessage({
@@ -632,18 +644,25 @@ async function runHlsDownload({
     const audioPartsMap = new Map();
     let fallbackNote;
     if (hasSeparateAudio) {
-      if (videoPlaylist.container === 'ts' && audioPlaylist.container === 'ts') {
+      const canPureJsAudioMux =
+        (videoPlaylist.container === 'ts' && (audioPlaylist.container === 'ts' || audioPlaylist.container === 'aac')) ||
+        (videoPlaylist.container === 'mp4' && audioPlaylist.container === 'mp4');
+      if (canPureJsAudioMux) {
         await downloadPlaylistOrdered({
           playlist: audioPlaylist,
           signal: controller.signal,
           initCache,
           keyCache,
           onSegmentFetched: reportDownloadProgress,
-          onSegmentReady: async ({ partIndex, data }) => {
+          onSegmentReady: async ({ partIndex, initKey, initBuffer, data }) => {
             let part = audioPartsMap.get(partIndex);
             if (!part) {
-              part = { chunks: [] };
+              part = { chunks: [], initWrittenKeys: new Set() };
               audioPartsMap.set(partIndex, part);
+            }
+            if (initBuffer && !part.initWrittenKeys.has(initKey)) {
+              part.initWrittenKeys.add(initKey);
+              part.chunks.push(new Uint8Array(initBuffer));
             }
             part.chunks.push(new Uint8Array(data));
           }
@@ -659,7 +678,11 @@ async function runHlsDownload({
       completedSegments,
       bytesDownloaded,
       progress: 100,
-      note: videoPlaylist.container === 'ts' ? 'Transmuxing MPEG-TS to faststart MP4...' : 'Assembling MP4...'
+      note: videoPlaylist.container === 'ts'
+        ? 'Transmuxing MPEG-TS to faststart MP4...'
+        : (videoPlaylist.container === 'mp4'
+            ? 'Converting fragmented MP4 to faststart MP4...'
+            : 'Assembling MP4...')
     });
 
     const sortedVideoParts = Array.from(videoPartsMap.entries())
@@ -686,6 +709,32 @@ async function runHlsDownload({
         );
       }
       blob = new Blob([mp4Bytes], { type: 'video/mp4' });
+    } else if (videoPlaylist.container === 'mp4') {
+      let mp4Bytes = null;
+      try {
+        mp4Bytes = defragmentFmp4ToMp4({
+          parts: sortedVideoParts,
+          audioParts: sortedAudioParts.length > 0 ? sortedAudioParts : undefined
+        });
+      } catch (err) {
+        const firstChunk = sortedVideoParts[0]?.chunks?.[0];
+        if (sortedAudioParts.length === 0 && firstChunk && isNonFragmentedMp4(firstChunk)) {
+          const allBuffers = [];
+          for (const part of sortedVideoParts) {
+            for (const chunk of part.chunks) {
+              allBuffers.push(chunk);
+            }
+          }
+          blob = new Blob(allBuffers, { type: 'video/mp4' });
+        } else {
+          throw new Error(
+            `${err?.message || 'Pure-JS fragmented MP4 conversion failed.'} Install or reconnect the Native FFmpeg Companion from the popup banner for full stream support.`
+          );
+        }
+      }
+      if (mp4Bytes) {
+        blob = new Blob([mp4Bytes], { type: 'video/mp4' });
+      }
     } else {
       const allBuffers = [];
       for (const part of sortedVideoParts) {
@@ -777,9 +826,13 @@ async function runDashDownload({
     const hasSeparateAudio = Boolean(audioTrack && audioTrack.segments.length > 0);
 
     if (!useNativeCompanion && hasSeparateAudio) {
-      throw new Error(
-        'Native FFmpeg Companion is required to mux split DASH video and audio tracks into MP4. Run install-companion.bat to enable DASH downloads.'
-      );
+      const canPureJsDashMux =
+        videoTrack.container === 'mp4' && audioTrack.container === 'mp4';
+      if (!canPureJsDashMux) {
+        throw new Error(
+          'Native FFmpeg Companion is required to mux split DASH video and audio tracks into MP4. Run install-companion.bat to enable DASH downloads.'
+        );
+      }
     }
 
     const totalSegments = videoTrack.segments.length + (hasSeparateAudio ? audioTrack.segments.length : 0);
@@ -889,7 +942,7 @@ async function runDashDownload({
       return;
     }
 
-    // Single-track DASH fallback (no separate audio)
+    // Pure-JS DASH fallback (single-track or fMP4 video + fMP4 audio)
     const buffers = [];
     await downloadDashTrackOrdered({
       track: videoTrack,
@@ -900,17 +953,55 @@ async function runDashDownload({
       }
     });
 
+    const audioBuffers = [];
+    if (hasSeparateAudio) {
+      await downloadDashTrackOrdered({
+        track: audioTrack,
+        signal: controller.signal,
+        onSegmentFetched,
+        onSegmentReady: async ({ data }) => {
+          audioBuffers.push(new Uint8Array(data));
+        }
+      });
+    }
+
     sendProgress({
       status: 'assembling',
       totalSegments,
       completedSegments,
       bytesDownloaded,
-      progress: 100
+      progress: 100,
+      note: videoTrack.container === 'mp4' ? 'Converting fragmented MP4 to faststart MP4...' : undefined
     });
 
     const ext = videoTrack.container === 'webm' ? 'webm' : 'mp4';
     const mime = ext === 'webm' ? 'video/webm' : 'video/mp4';
-    const blob = new Blob(buffers, { type: mime });
+
+    let blob;
+    if (videoTrack.container === 'mp4') {
+      let mp4Bytes = null;
+      try {
+        mp4Bytes = defragmentFmp4ToMp4({
+          parts: [{ chunks: buffers }],
+          audioParts: hasSeparateAudio ? [{ chunks: audioBuffers }] : undefined
+        });
+      } catch (err) {
+        const firstChunk = buffers[0];
+        if (!hasSeparateAudio && firstChunk && isNonFragmentedMp4(firstChunk)) {
+          blob = new Blob(buffers, { type: mime });
+        } else {
+          throw new Error(
+            `${err?.message || 'Pure-JS DASH fMP4 conversion failed.'} Install or reconnect the Native FFmpeg Companion from the popup banner for full DASH support.`
+          );
+        }
+      }
+      if (mp4Bytes) {
+        blob = new Blob([mp4Bytes], { type: mime });
+      }
+    } else {
+      blob = new Blob(buffers, { type: mime });
+    }
+
     const blobUrl = URL.createObjectURL(blob);
     activeBlobUrls.set(jobId, blobUrl);
 

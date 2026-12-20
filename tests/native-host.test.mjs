@@ -241,7 +241,7 @@ test('buildFfmpegArgs applies aac_adtstoasc ONLY for AAC in TS and transcodes no
   });
   assert.ok(!tsMp3.args.includes('aac_adtstoasc'), 'TS+MP3 must omit aac_adtstoasc');
 
-  // 4. fMP4 with AAC audio -> MUST NOT include aac_adtstoasc
+  // 4. fMP4 with AAC audio -> MUST NOT include aac_adtstoasc or +genpts
   const mp4Aac = buildFfmpegArgs({
     videoInput: {
       path: 'in.mp4',
@@ -251,6 +251,8 @@ test('buildFfmpegArgs applies aac_adtstoasc ONLY for AAC in TS and transcodes no
     outputPath: 'out.mp4.part'
   });
   assert.ok(!mp4Aac.args.includes('aac_adtstoasc'), 'MP4+AAC must omit aac_adtstoasc');
+  assert.ok(mp4Aac.args.includes('+discardcorrupt'), 'MP4 must use +discardcorrupt');
+  assert.ok(!mp4Aac.args.includes('+genpts+discardcorrupt'), 'MP4 must NOT use +genpts');
 
   // 5. WebM with H.264/AV1 video + Opus separate audio -> transcode audio to AAC 192k while keeping video copy
   const opusSeparate = buildFfmpegArgs({
@@ -271,6 +273,55 @@ test('buildFfmpegArgs applies aac_adtstoasc ONLY for AAC in TS and transcodes no
   assert.equal(opusSeparate.args[cvIdx + 1], 'copy');
   assert.equal(opusSeparate.args[caIdx + 1], 'aac');
   assert.ok(!opusSeparate.args.includes('aac_adtstoasc'));
+  assert.ok(!opusSeparate.args.includes('+genpts+discardcorrupt'), 'MP4/WebM must NOT use +genpts');
+  assert.equal(
+    opusSeparate.args.filter((a) => a === '+discardcorrupt').length,
+    2,
+    'Both MP4 and WebM inputs must use +discardcorrupt'
+  );
+
+  // 6. Separate raw ADTS AAC audio container -> applies aac_adtstoasc and +genpts+discardcorrupt for AAC input only
+  const rawAacSeparate = buildFfmpegArgs({
+    videoInput: {
+      path: 'v.mp4',
+      container: 'mp4',
+      probe: { streams: [{ codec_type: 'video', codec_name: 'h264' }] }
+    },
+    audioInput: {
+      path: 'a.aac',
+      container: 'aac',
+      probe: { streams: [{ codec_type: 'audio', codec_name: 'aac' }] }
+    },
+    outputPath: 'out.mp4.part'
+  });
+  assert.ok(rawAacSeparate.args.includes('aac_adtstoasc'), 'Raw AAC audio container must apply aac_adtstoasc');
+  assert.equal(
+    rawAacSeparate.args.filter((a) => a === '+discardcorrupt').length,
+    1,
+    'MP4 video input must use +discardcorrupt'
+  );
+  assert.equal(
+    rawAacSeparate.args.filter((a) => a === '+genpts+discardcorrupt').length,
+    1,
+    'Raw AAC audio input must use +genpts+discardcorrupt'
+  );
+
+  // 7. Separate audioInput whose probe has no audio stream -> emits warning and -an
+  const emptyAudioSeparate = buildFfmpegArgs({
+    videoInput: {
+      path: 'v.mp4',
+      container: 'mp4',
+      probe: { streams: [{ codec_type: 'video', codec_name: 'h264' }] }
+    },
+    audioInput: {
+      path: 'a.mp4',
+      container: 'mp4',
+      probe: { streams: [] }
+    },
+    outputPath: 'out.mp4.part'
+  });
+  assert.ok(emptyAudioSeparate.args.includes('-an'));
+  assert.ok(emptyAudioSeparate.warnings.some((w) => /no recognizable audio stream/i.test(w)));
 });
 
 test('cancel_job cleans up job temp directory and returns job_cancelled', async () => {
@@ -477,6 +528,238 @@ test(
       const probe = JSON.parse(stdout);
       assert.ok(probe.streams.some((s) => s.codec_type === 'video' && s.codec_name === 'h264'));
       assert.ok(probe.streams.some((s) => s.codec_type === 'audio' && s.codec_name === 'aac'));
+    } finally {
+      await host.close();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  }
+);
+
+function parseTopLevelBoxes(buf) {
+  const boxes = [];
+  let pos = 0;
+  while (pos + 8 <= buf.length) {
+    let size = buf.readUInt32BE(pos);
+    const type = buf.subarray(pos + 4, pos + 8).toString('ascii');
+    if (size === 1) {
+      if (pos + 16 > buf.length) break;
+      size = Number(buf.readBigUInt64BE(pos + 8));
+    } else if (size === 0) {
+      size = buf.length - pos;
+    }
+    if (size < 8) break;
+    boxes.push({ type, offset: pos, size });
+    pos += size;
+  }
+  return boxes;
+}
+
+test(
+  'end-to-end FFmpeg Companion muxes Twitter-style fMP4 video + separate fMP4 audio into faststart MP4 with audio',
+  { skip: !FFMPEG_PATH || !FFPROBE_PATH ? 'ffmpeg/ffprobe not installed in native-host/bin or PATH' : false },
+  async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'fvd-fmp4-e2e-'));
+    const tmpDownloads = path.join(tmpDir, 'downloads');
+    await fsp.mkdir(tmpDownloads, { recursive: true });
+
+    const videoFmp4 = path.join(tmpDir, 'video_only.mp4');
+    const audioFmp4 = path.join(tmpDir, 'audio_only.mp4');
+
+    await execFileAsync(FFMPEG_PATH, [
+      '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=2',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'mp4', videoFmp4
+    ], { windowsHide: true });
+
+    await execFileAsync(FFMPEG_PATH, [
+      '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+      '-c:a', 'aac', '-b:a', '128k',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'mp4', audioFmp4
+    ], { windowsHide: true });
+
+    const host = spawnHost(tmpDownloads);
+    const jobId = `fmp4_e2e_${Date.now()}`;
+
+    try {
+      host.send({
+        type: 'start_job',
+        jobId,
+        filename: 'twitter_fmp4_clip.mp4',
+        subfolder: 'E2E',
+        outputFormat: 'mp4',
+        videoContainer: 'mp4',
+        hasAudio: true,
+        audioContainer: 'mp4'
+      });
+      assert.equal((await host.nextMessage()).type, 'job_started');
+
+      let seq = 0;
+      const streamFile = async (filePath, track) => {
+        const buf = await fsp.readFile(filePath);
+        const CHUNK = 128 * 1024;
+        for (let off = 0; off < buf.length; off += CHUNK) {
+          const slice = buf.subarray(off, Math.min(off + CHUNK, buf.length));
+          const mySeq = seq++;
+          host.send({
+            type: 'write_chunk',
+            jobId,
+            track,
+            partIndex: 0,
+            seq: mySeq,
+            dataBase64: slice.toString('base64')
+          });
+          const ack = await host.nextMessage();
+          assert.equal(ack.ok, true);
+          assert.equal(ack.type, 'chunk_ack');
+        }
+      };
+
+      await streamFile(videoFmp4, 'video');
+      await streamFile(audioFmp4, 'audio');
+
+      host.send({ type: 'finish_job', jobId });
+
+      const progressMsg = await host.nextMessage(30000);
+      assert.equal(progressMsg.type, 'job_progress');
+
+      const doneMsg = await host.nextMessage(30000);
+      assert.equal(doneMsg.ok, true);
+      assert.equal(doneMsg.type, 'job_done');
+      assert.equal(doneMsg.filename, 'twitter_fmp4_clip.mp4');
+      assert.equal(fs.existsSync(doneMsg.outputPath), true);
+
+      const outBytes = await fsp.readFile(doneMsg.outputPath);
+      const boxes = parseTopLevelBoxes(outBytes);
+      const moovBox = boxes.find((b) => b.type === 'moov');
+      const mdatBox = boxes.find((b) => b.type === 'mdat');
+      assert.ok(moovBox && mdatBox, 'Output MP4 must contain moov and mdat');
+      assert.ok(moovBox.offset < mdatBox.offset, 'moov must appear before mdat (faststart)');
+      assert.equal(boxes.filter((b) => b.type === 'moof').length, 0, 'Output MP4 must contain zero moof boxes');
+
+      const { stdout } = await execFileAsync(FFPROBE_PATH, [
+        '-v', 'error',
+        '-show_entries', 'stream=codec_type,codec_name:format=duration,start_time',
+        '-of', 'json',
+        doneMsg.outputPath
+      ], { windowsHide: true });
+      const probe = JSON.parse(stdout);
+      assert.ok(probe.streams.some((s) => s.codec_type === 'video' && s.codec_name === 'h264'));
+      assert.ok(probe.streams.some((s) => s.codec_type === 'audio' && s.codec_name === 'aac'));
+
+      const dur = Number(probe.format?.duration);
+      const startTime = Number(probe.format?.start_time || 0);
+      assert.ok(dur > 1.5 && dur < 2.6, `Expected duration ~2.0s, got ${dur}`);
+      assert.ok(Math.abs(startTime) < 0.25, `Expected start_time near 0, got ${startTime}`);
+    } finally {
+      await host.close();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  }
+);
+
+test(
+  'end-to-end FFmpeg Companion preserves duration and start_time for B-frame + non-zero timestamp fMP4',
+  { skip: !FFMPEG_PATH || !FFPROBE_PATH ? 'ffmpeg/ffprobe not installed in native-host/bin or PATH' : false },
+  async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'fvd-fmp4-bframe-e2e-'));
+    const tmpDownloads = path.join(tmpDir, 'downloads');
+    await fsp.mkdir(tmpDownloads, { recursive: true });
+
+    const videoFmp4 = path.join(tmpDir, 'video_bframe.mp4');
+    const audioFmp4 = path.join(tmpDir, 'audio_offset.mp4');
+
+    await execFileAsync(FFMPEG_PATH, [
+      '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=2',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-bf', '2',
+      '-output_ts_offset', '12',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'mp4', videoFmp4
+    ], { windowsHide: true });
+
+    await execFileAsync(FFMPEG_PATH, [
+      '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+      '-c:a', 'aac', '-b:a', '128k',
+      '-output_ts_offset', '12',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'mp4', audioFmp4
+    ], { windowsHide: true });
+
+    const host = spawnHost(tmpDownloads);
+    const jobId = `fmp4_bframe_e2e_${Date.now()}`;
+
+    try {
+      host.send({
+        type: 'start_job',
+        jobId,
+        filename: 'bframe_offset_clip.mp4',
+        subfolder: 'E2E',
+        outputFormat: 'mp4',
+        videoContainer: 'mp4',
+        hasAudio: true,
+        audioContainer: 'mp4'
+      });
+      assert.equal((await host.nextMessage()).type, 'job_started');
+
+      let seq = 0;
+      const streamFile = async (filePath, track) => {
+        const buf = await fsp.readFile(filePath);
+        const CHUNK = 128 * 1024;
+        for (let off = 0; off < buf.length; off += CHUNK) {
+          const slice = buf.subarray(off, Math.min(off + CHUNK, buf.length));
+          const mySeq = seq++;
+          host.send({
+            type: 'write_chunk',
+            jobId,
+            track,
+            partIndex: 0,
+            seq: mySeq,
+            dataBase64: slice.toString('base64')
+          });
+          const ack = await host.nextMessage();
+          assert.equal(ack.ok, true);
+          assert.equal(ack.type, 'chunk_ack');
+        }
+      };
+
+      await streamFile(videoFmp4, 'video');
+      await streamFile(audioFmp4, 'audio');
+
+      host.send({ type: 'finish_job', jobId });
+
+      const progressMsg = await host.nextMessage(30000);
+      assert.equal(progressMsg.type, 'job_progress');
+
+      const doneMsg = await host.nextMessage(30000);
+      assert.equal(doneMsg.ok, true);
+      assert.equal(doneMsg.type, 'job_done');
+      assert.equal(doneMsg.filename, 'bframe_offset_clip.mp4');
+      assert.equal(fs.existsSync(doneMsg.outputPath), true);
+
+      const outBytes = await fsp.readFile(doneMsg.outputPath);
+      const boxes = parseTopLevelBoxes(outBytes);
+      const moovBox = boxes.find((b) => b.type === 'moov');
+      const mdatBox = boxes.find((b) => b.type === 'mdat');
+      assert.ok(moovBox && mdatBox, 'Output MP4 must contain moov and mdat');
+      assert.ok(moovBox.offset < mdatBox.offset, 'moov must appear before mdat (faststart)');
+      assert.equal(boxes.filter((b) => b.type === 'moof').length, 0, 'Output MP4 must contain zero moof boxes');
+
+      const { stdout } = await execFileAsync(FFPROBE_PATH, [
+        '-v', 'error',
+        '-show_entries', 'stream=codec_type,codec_name:format=duration,start_time',
+        '-of', 'json',
+        doneMsg.outputPath
+      ], { windowsHide: true });
+      const probe = JSON.parse(stdout);
+      assert.ok(probe.streams.some((s) => s.codec_type === 'video' && s.codec_name === 'h264'));
+      assert.ok(probe.streams.some((s) => s.codec_type === 'audio' && s.codec_name === 'aac'));
+
+      const dur = Number(probe.format?.duration);
+      const startTime = Number(probe.format?.start_time || 0);
+      assert.ok(dur > 1.5 && dur < 2.6, `Expected duration ~2.0s, got ${dur}`);
+      assert.ok(Math.abs(startTime) < 0.25, `Expected start_time near 0, got ${startTime}`);
     } finally {
       await host.close();
       await fsp.rm(tmpDir, { recursive: true, force: true });

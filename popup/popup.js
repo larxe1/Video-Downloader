@@ -1,8 +1,10 @@
 import {
+  cleanVideoTitle,
   estimateHlsBytes,
   formatBytes,
   formatDuration,
-  getNameFromUrl
+  getNameFromUrl,
+  isGenericTitle
 } from '../background/media-utils.js';
 
 const elements = {
@@ -55,6 +57,9 @@ function sortMediaItems(items) {
     }
     const kindDiff = (rankKind[a.kind] ?? 4) - (rankKind[b.kind] ?? 4);
     if (kindDiff !== 0) return kindDiff;
+    if (a.kind === 'hls' && b.kind === 'hls' && Boolean(b.isMasterPlaylist) !== Boolean(a.isMasterPlaylist)) {
+      return b.isMasterPlaylist ? 1 : -1;
+    }
     if ((b.height || 0) !== (a.height || 0)) {
       return (b.height || 0) - (a.height || 0);
     }
@@ -188,6 +193,7 @@ function renderCompanionBanner(companion, extensionId) {
   if (latestCompanion.connected) {
     elements.companionBanner.classList.add('is-connected');
     elements.companionBanner.classList.remove('is-disconnected');
+    elements.companionBanner.title = '';
     elements.companionStatusText.textContent = latestCompanion.ffmpegVersion
       ? `FFmpeg Companion connected (${latestCompanion.ffmpegVersion})`
       : 'FFmpeg Companion connected';
@@ -195,8 +201,10 @@ function renderCompanionBanner(companion, extensionId) {
   } else {
     elements.companionBanner.classList.remove('is-connected');
     elements.companionBanner.classList.add('is-disconnected');
-    elements.companionStatusText.textContent =
-      'Built-in MP4 mode active — install FFmpeg Companion for DASH, dual-audio & large files';
+    elements.companionBanner.title = latestCompanion.error || '';
+    elements.companionStatusText.textContent = latestCompanion.error
+      ? 'FFmpeg Companion disconnected — click Copy setup cmd or Recheck'
+      : 'Built-in MP4 mode active — install FFmpeg Companion for DASH, dual-audio & large files';
     elements.companionCopyCmdBtn.hidden = false;
   }
 }
@@ -506,13 +514,29 @@ function renderVideos(tabState) {
   elements.videoCount.textContent =
     downloadableCount === 1 ? '1 video detected' : `${downloadableCount} videos detected`;
 
-  const fallbackTitle = tabMeta.pageTitle || currentTab?.title || '';
+  const resolveDisplayTitle = (item) => {
+    const pageUrl = currentTab?.url || '';
+    const candidates = [
+      item.title,
+      tabMeta.activeMeta?.title,
+      tabMeta.pageTitle,
+      currentTab?.title,
+      getNameFromUrl(item.url)
+    ];
+    for (const candidate of candidates) {
+      const cleaned = cleanVideoTitle(candidate, { pageUrl });
+      if (cleaned && !isGenericTitle(cleaned)) {
+        return cleaned;
+      }
+    }
+    return 'Video';
+  };
 
   for (const item of sorted) {
     const li = document.createElement('li');
     li.className = 'media-card';
 
-    const displayTitle = item.title || fallbackTitle || getNameFromUrl(item.url);
+    const displayTitle = resolveDisplayTitle(item);
     const isDrmProtected = item.drmProtected === true;
 
     const top = document.createElement('div');
@@ -539,8 +563,21 @@ function renderVideos(tabState) {
       metaRow.appendChild(createBadge('DRM Protected', 'badge-danger'));
     }
 
-    const activeWidth = item.width || tabMeta.activeMeta?.width || 0;
-    const activeHeight = item.height || tabMeta.activeMeta?.height || 0;
+    if (item.kind === 'hls' && item.hasSeparateAudio && !latestCompanion.connected) {
+      const b = createBadge('Companion needed for audio', 'badge-warn');
+      b.title = 'This stream has a separate audio track. Install or reconnect FFmpeg Companion to include audio.';
+      metaRow.appendChild(b);
+    }
+
+    if (item.kind === 'mse' && item.hasVideo && !item.hasAudio) {
+      const b = createBadge('No audio buffered', 'badge-warn');
+      b.title = 'No audio track has been buffered yet (video may be muted). Unmute the video or download the HLS stream instead.';
+      metaRow.appendChild(b);
+    }
+
+    const allowActiveDims = item.kind !== 'hls' || item.isMasterPlaylist !== false;
+    const activeWidth = item.width || (allowActiveDims ? tabMeta.activeMeta?.width : 0) || 0;
+    const activeHeight = item.height || (allowActiveDims ? tabMeta.activeMeta?.height : 0) || 0;
     if (activeHeight > 0) {
       metaRow.appendChild(createBadge(`${activeHeight}p`));
     } else if (activeWidth > 0) {
@@ -886,14 +923,42 @@ elements.companionRecheckBtn.addEventListener('click', async () => {
   }
 });
 
-elements.companionCopyCmdBtn.addEventListener('click', () => {
+elements.companionCopyCmdBtn.addEventListener('click', async () => {
   const extId = latestExtensionId || chrome.runtime?.id || '<EXTENSION_ID>';
-  const cmd = `native-host\\install-companion.bat -ExtensionId ${extId}`;
-  copyTextWithFeedback(
+  let nativeHostDir = '';
+
+  try {
+    const manifestUrl = chrome.runtime.getURL(
+      'native-host/com.freevideodownloader.companion.json'
+    );
+    const res = await fetch(manifestUrl);
+    if (res.ok) {
+      const manifest = await res.json();
+      const manifestPath = typeof manifest?.path === 'string' ? manifest.path.trim() : '';
+      if (manifestPath) {
+        const lastSep = Math.max(manifestPath.lastIndexOf('\\'), manifestPath.lastIndexOf('/'));
+        if (lastSep > 0) {
+          nativeHostDir = manifestPath.slice(0, lastSep);
+        }
+      }
+    }
+  } catch {
+    // Manifest may not have been generated yet; fall back to relative path command
+  }
+
+  const cmd = nativeHostDir
+    ? `powershell -NoProfile -ExecutionPolicy Bypass -File "${nativeHostDir}\\install-companion.ps1" -ExtensionId ${extId}`
+    : `powershell -NoProfile -ExecutionPolicy Bypass -File ".\\native-host\\install-companion.ps1" -ExtensionId ${extId}`;
+
+  const statusNote = nativeHostDir
+    ? 'Setup command copied — paste anywhere in PowerShell or CMD.'
+    : 'Copied — run from the extension folder or double-click native-host\\install-companion.bat.';
+
+  await copyTextWithFeedback(
     cmd,
     elements.companionCopyCmdBtn,
     'Copied',
-    'Setup command copied to clipboard.'
+    statusNote
   );
 });
 

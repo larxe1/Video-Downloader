@@ -11,6 +11,7 @@ $RepoDir = Split-Path -Parent $ScriptDir
 $BinDir = Join-Path $ScriptDir 'bin'
 $HostMjsPath = Join-Path $ScriptDir 'host.mjs'
 $HostCmdPath = Join-Path $ScriptDir 'host.cmd'
+$HostExePath = Join-Path $ScriptDir 'fvd-host.exe'
 $ManifestPath = Join-Path $ScriptDir "$HostName.json"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
 
@@ -199,12 +200,240 @@ function Find-UnpackedExtensionIds {
   return @($found)
 }
 
+function ConvertTo-CSharpStringLiteral {
+  param([string]$Value)
+  if ($null -eq $Value) { return '""' }
+  $escaped = $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n')
+  return "`"$escaped`""
+}
+
+function Build-NativeLauncherExe {
+  param(
+    [Parameter(Mandatory = $true)][string]$NodePath,
+    [Parameter(Mandatory = $true)][string]$HostMjsPath,
+    [Parameter(Mandatory = $true)][string]$OutputExePath
+  )
+
+  $cscCandidates = @(
+    'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe',
+    'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe'
+  )
+  $cscPath = $null
+  foreach ($candidate in $cscCandidates) {
+    if (Test-Path $candidate) {
+      $cscPath = $candidate
+      break
+    }
+  }
+
+  if (-not $cscPath) {
+    Write-Warning '.NET Framework csc.exe was not found; falling back to host.cmd launcher.'
+    return $false
+  }
+
+  $tempRoot = if (Test-Path 'D:\DevTools\temp') {
+    'D:\DevTools\temp'
+  } elseif (Test-Path 'D:\DevTools') {
+    'D:\DevTools\temp'
+  } else {
+    $env:TEMP
+  }
+  if (-not (Test-Path $tempRoot)) {
+    New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+  }
+
+  $nodeLit = ConvertTo-CSharpStringLiteral $NodePath
+  $hostLit = ConvertTo-CSharpStringLiteral $HostMjsPath
+
+  $csSource = @"
+using System;
+using System.Diagnostics;
+using System.Text;
+
+internal static class FvdNativeHostLauncher
+{
+    private static readonly string NodePath = $nodeLit;
+    private static readonly string HostMjsPath = $hostLit;
+
+    private static string QuoteArg(string arg)
+    {
+        if (arg == null)
+        {
+            return "\"\"";
+        }
+        if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\t', '\n', '\v', '"' }) == -1)
+        {
+            return arg;
+        }
+        var sb = new StringBuilder();
+        sb.Append('"');
+        int backslashes = 0;
+        foreach (char c in arg)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                sb.Append('\\', backslashes);
+                sb.Append(c);
+                backslashes = 0;
+            }
+        }
+        sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    private static void PumpStream(System.IO.Stream source, System.IO.Stream destination, bool closeDestinationOnEof, bool flushEachChunk)
+    {
+        try
+        {
+            byte[] buffer = new byte[65536];
+            int read;
+            while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                destination.Write(buffer, 0, read);
+                if (flushEachChunk)
+                {
+                    destination.Flush();
+                }
+            }
+            destination.Flush();
+        }
+        catch
+        {
+        }
+        finally
+        {
+            if (closeDestinationOnEof)
+            {
+                try { destination.Close(); } catch { }
+            }
+        }
+    }
+
+    private static int Main(string[] args)
+    {
+        try
+        {
+            var argLine = new StringBuilder();
+            argLine.Append(QuoteArg(HostMjsPath));
+
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    argLine.Append(' ');
+                    argLine.Append(QuoteArg(args[i]));
+                }
+            }
+
+            var psi = new ProcessStartInfo();
+            psi.FileName = NodePath;
+            psi.Arguments = argLine.ToString();
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardInput = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+
+            using (var proc = Process.Start(psi))
+            {
+                if (proc == null)
+                {
+                    return 1;
+                }
+
+                var parentIn = Console.OpenStandardInput();
+                var parentOut = Console.OpenStandardOutput();
+                var parentErr = Console.OpenStandardError();
+
+                var childIn = proc.StandardInput.BaseStream;
+                var childOut = proc.StandardOutput.BaseStream;
+                var childErr = proc.StandardError.BaseStream;
+
+                var inThread = new System.Threading.Thread(() => PumpStream(parentIn, childIn, true, true));
+                inThread.IsBackground = true;
+                inThread.Start();
+
+                var outThread = new System.Threading.Thread(() => PumpStream(childOut, parentOut, false, true));
+                outThread.IsBackground = true;
+                outThread.Start();
+
+                var errThread = new System.Threading.Thread(() => PumpStream(childErr, parentErr, false, true));
+                errThread.IsBackground = true;
+                errThread.Start();
+
+                proc.WaitForExit();
+                outThread.Join();
+                errThread.Join();
+                return proc.ExitCode;
+            }
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                Console.Error.WriteLine(ex.Message);
+            }
+            catch
+            {
+            }
+            return 1;
+        }
+    }
+}
+"@
+
+  $buildId = [Guid]::NewGuid().ToString('N')
+  $tempCsPath = Join-Path $tempRoot "fvd-host-$buildId.cs"
+  $tempExePath = "$OutputExePath.$buildId.tmp"
+
+  try {
+    Write-Utf8NoBom -Path $tempCsPath -Content $csSource
+    $compileOutput = & $cscPath /nologo /optimize+ /target:exe "/out:$tempExePath" $tempCsPath 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tempExePath)) {
+      $detail = ($compileOutput | Out-String).Trim()
+      Write-Warning "Failed to compile fvd-host.exe (exit $LASTEXITCODE): $detail. Falling back to host.cmd."
+      return $false
+    }
+    Move-Item -Path $tempExePath -Destination $OutputExePath -Force
+    return $true
+  } catch {
+    Write-Warning "Failed to build fvd-host.exe: $($_.Exception.Message). Falling back to host.cmd."
+    return $false
+  } finally {
+    if (Test-Path $tempCsPath) {
+      Remove-Item -Path $tempCsPath -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $tempExePath) {
+      Remove-Item -Path $tempExePath -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 function Test-NativeHostPing {
-  param([string]$CmdPath)
+  param(
+    [Alias('CmdPath')]
+    [Parameter(Mandatory = $true)][string]$LauncherPath
+  )
 
   $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = 'cmd.exe'
-  $psi.Arguments = "/c `"$CmdPath`""
+  if ([System.IO.Path]::GetExtension($LauncherPath) -ieq '.exe') {
+    $psi.FileName = $LauncherPath
+    $psi.Arguments = ''
+  } else {
+    $psi.FileName = 'cmd.exe'
+    $psi.Arguments = "/c `"$LauncherPath`""
+  }
   $psi.UseShellExecute = $false
   $psi.RedirectStandardInput = $true
   $psi.RedirectStandardOutput = $true
@@ -355,16 +584,24 @@ if ($idSet.Count -gt 0) {
   $allowedOrigins = @('chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/')
 }
 
-# 4. Write host.cmd (ASCII / UTF-8 without BOM)
+# 4. Write host.cmd (ASCII / UTF-8 without BOM) and compile fvd-host.exe wrapper
 $hostCmdContent = "@echo off`r`n`"$nodePath`" `"$HostMjsPath`" %*`r`n"
 Write-Utf8NoBom -Path $HostCmdPath -Content $hostCmdContent
 Write-Host "Wrote launcher: $HostCmdPath"
+
+$registeredLauncherPath = $HostCmdPath
+if (Build-NativeLauncherExe -NodePath $nodePath -HostMjsPath $HostMjsPath -OutputExePath $HostExePath) {
+  $registeredLauncherPath = $HostExePath
+  Write-Host "Built wrapper : $HostExePath"
+} else {
+  Write-Host "Using fallback: $HostCmdPath"
+}
 
 # 5. Write native messaging manifest JSON (UTF-8 without BOM)
 $manifestObj = [ordered]@{
   name            = $HostName
   description     = 'Free Video Downloader Native FFmpeg Companion'
-  path            = $HostCmdPath
+  path            = $registeredLauncherPath
   type            = 'stdio'
   allowed_origins = $allowedOrigins
 }
@@ -372,11 +609,24 @@ $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`r`n"
 Write-Utf8NoBom -Path $ManifestPath -Content $manifestJson
 Write-Host "Wrote manifest: $ManifestPath"
 
-# 6. Register HKCU keys for Chrome & Edge
+# 6. Register HKCU keys for Edge, Chrome, Wow6432Node, and installed Chromium browsers
 $regKeys = @(
+  "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
   "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
-  "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName"
+  "HKCU:\Software\Wow6432Node\Microsoft\Edge\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\Wow6432Node\Google\Chrome\NativeMessagingHosts\$HostName"
 )
+$optionalBrowsers = @(
+  @{ Parent = 'HKCU:\Software\BraveSoftware\Brave-Browser'; Key = "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName" },
+  @{ Parent = 'HKCU:\Software\Chromium';                    Key = "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName" },
+  @{ Parent = 'HKCU:\Software\Vivaldi';                     Key = "HKCU:\Software\Vivaldi\NativeMessagingHosts\$HostName" },
+  @{ Parent = 'HKCU:\Software\Opera Software\Opera Stable'; Key = "HKCU:\Software\Opera Software\Opera Stable\NativeMessagingHosts\$HostName" }
+)
+foreach ($browser in $optionalBrowsers) {
+  if (Test-Path $browser.Parent) {
+    $regKeys += $browser.Key
+  }
+}
 foreach ($regKey in $regKeys) {
   if (-not (Test-Path $regKey)) {
     New-Item -Path $regKey -Force | Out-Null
@@ -385,9 +635,9 @@ foreach ($regKey in $regKeys) {
   Write-Host "Registered    : $regKey -> $ManifestPath"
 }
 
-# 7. Live stdio ping self-test through host.cmd
-Write-Host "Running live stdio ping self-test via host.cmd ..."
-$pong = Test-NativeHostPing -CmdPath $HostCmdPath
+# 7. Live stdio ping self-test through registered launcher
+Write-Host "Running live stdio ping self-test via $(Split-Path -Leaf $registeredLauncherPath) ..."
+$pong = Test-NativeHostPing -LauncherPath $registeredLauncherPath
 
 if (-not $pong -or $pong.ok -ne $true -or $pong.type -ne 'pong') {
   throw "Live self-test failed. Unexpected response: $($pong | ConvertTo-Json -Compress)"

@@ -11,6 +11,7 @@
   }
   window.__freeVideoDownloaderRuntimeId = RUNTIME_ID;
 
+  const initialPageUrl = location.href;
   const listenerController = new AbortController();
   const MAX_FRAME_DATA_URL_LENGTH = 40000;
   const MAX_FRAME_WIDTH = 160;
@@ -25,19 +26,271 @@
   const pendingExports = new Map();
   let exportCounter = 0;
   let mutationObserver = null;
+  let titleObserver = null;
+
+  const GENERIC_CONTENT_TITLES = new Set([
+    'home', 'explore', 'search', 'notifications', 'messages', 'bookmarks',
+    'profile', 'for you', 'following', 'x', 'twitter', 'redgifs', 'watch',
+    'video', 'videos', 'playlist', 'master', 'index', 'manifest', 'chunklist',
+    'stream', 'media', 'untitled', 'audio', 'clip', 'video player',
+    'embedded video', 'play', 'youtube', 'reddit', 'tiktok', 'vimeo',
+    'twitch', 'streamable', 'dailymotion', 'gifs', 'browse', 'trending',
+    'latest', 'top', 'niches'
+  ]);
+
+  function normalizeText(value) {
+    return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  }
+
+  function isGenericContentTitle(raw) {
+    let text = normalizeText(raw);
+    if (!text) return true;
+    while (/^(?:\(\d+\+?\)|\[\d+\+?\]|[•·])\s*/.test(text)) {
+      text = text.replace(/^(?:\(\d+\+?\)|\[\d+\+?\]|[•·])\s*/, '');
+    }
+    let prev;
+    do {
+      prev = text;
+      text = text
+        .replace(/\s+\/\s*(?:X|Twitter)$/i, '')
+        .replace(/\s+[|\-\u2013\u2014]\s*(?:YouTube|RedGIFs|Vimeo|Reddit|TikTok|Twitch|Streamable|Dailymotion|X|Twitter)$/i, '')
+        .trim();
+    } while (text !== prev);
+    if (!text) return true;
+    const lower = text.toLowerCase();
+    if (GENERIC_CONTENT_TITLES.has(lower)) return true;
+    if (/^[\d\s_-]+$/.test(text)) return true;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text)) return true;
+    if (/^[0-9a-f]{8,}$/i.test(text)) return true;
+    if (/^(?:https?:\/\/)?(?:[a-z0-9-]+\.)+[a-z]{2,12}\/?$/i.test(lower)) return true;
+    return false;
+  }
+
+  function humanizeSlug(rawSlug) {
+    let decoded = String(rawSlug || '');
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      // Keep raw slug
+    }
+    let stem = decoded.replace(/\.[a-z0-9]{2,5}$/i, '');
+    let prev;
+    do {
+      prev = stem;
+      stem = stem.replace(/-(?:mobile|silent|sd|hd|poster|thumb|preview)$/i, '');
+    } while (stem !== prev);
+    return stem
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .replace(/[_.-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function getJsonLdVideoTitle() {
+    const scripts = document.querySelectorAll('script[type="application/ld+json"]');
+    const findName = (node) => {
+      if (!node || typeof node !== 'object') return '';
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const found = findName(item);
+          if (found) return found;
+        }
+        return '';
+      }
+      const types = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
+      if (types.some((t) => typeof t === 'string' && t.toLowerCase() === 'videoobject')) {
+        const name = normalizeText(node.name);
+        if (name && !isGenericContentTitle(name)) return name;
+      }
+      if (node['@graph']) {
+        return findName(node['@graph']);
+      }
+      return '';
+    };
+
+    for (const script of scripts) {
+      try {
+        const parsed = JSON.parse(script.textContent || '');
+        const found = findName(parsed);
+        if (found) return found;
+      } catch {
+        // Ignore malformed JSON-LD blocks
+      }
+    }
+    return '';
+  }
+
+  function extractTitleForVideo(video) {
+    if (!video || typeof video.closest !== 'function') return '';
+    const host = location.hostname || '';
+
+    // Twitter / X
+    if (/(^|\.)(x\.com|twitter\.com)$/i.test(host)) {
+      const article = video.closest('article[data-testid="tweet"], article');
+      if (article) {
+        const tweetTextEl = article.querySelector('[data-testid="tweetText"]');
+        const rawTweetText = tweetTextEl ? (tweetTextEl.innerText || tweetTextEl.textContent || '') : '';
+        const tweetText = normalizeText(rawTweetText.replace(/https?:\/\/t\.co\/\S+/gi, ' '));
+
+        const userNameEl = article.querySelector('[data-testid="User-Name"]');
+        let handle = '';
+        if (userNameEl) {
+          const userText = userNameEl.innerText || userNameEl.textContent || '';
+          const handleMatch = userText.match(/@[A-Za-z0-9_]{1,30}/);
+          if (handleMatch) {
+            handle = handleMatch[0];
+          } else {
+            const firstLine = normalizeText(userText.split(/\r?\n/)[0] || '');
+            if (firstLine && !isGenericContentTitle(firstLine)) {
+              handle = firstLine;
+            }
+          }
+        }
+
+        if (handle && tweetText) return `${handle} - ${tweetText}`;
+        if (tweetText) return tweetText;
+        if (handle) return handle;
+      }
+    }
+
+    // RedGifs
+    if (/(^|\.)redgifs\.com$/i.test(host)) {
+      const container = video.closest(
+        '[class*="GifPreview"], [class*="Player"], [class*="feed"], article, section'
+      );
+      let description = '';
+      let creator = '';
+      const tags = [];
+      let slug = '';
+
+      if (container) {
+        const descEl = container.querySelector(
+          '[class*="description"], [class*="caption"], [class*="title"], h1, h2'
+        );
+        const rawDesc = normalizeText(descEl?.innerText || descEl?.textContent || '');
+        if (rawDesc && !isGenericContentTitle(rawDesc)) {
+          description = rawDesc;
+        }
+
+        const creatorLink = container.querySelector('a[href*="/users/"]');
+        if (creatorLink) {
+          const linkText = normalizeText(creatorLink.textContent || '');
+          const hrefMatch = (creatorLink.getAttribute('href') || '').match(/\/users\/([^/?#]+)/i);
+          const candidateCreator = linkText || (hrefMatch ? hrefMatch[1] : '');
+          if (candidateCreator && !isGenericContentTitle(candidateCreator)) {
+            creator = candidateCreator;
+          }
+        }
+
+        const seenTags = new Set();
+        for (const tagLink of container.querySelectorAll('a[href*="/gifs/"]')) {
+          if (tags.length >= 3) break;
+          const tagText = normalizeText(tagLink.textContent || '');
+          const key = tagText.toLowerCase();
+          if (!tagText || seenTags.has(key) || isGenericContentTitle(tagText)) continue;
+          seenTags.add(key);
+          tags.push(tagText);
+        }
+
+        const watchLink = container.querySelector('a[href*="/watch/"]');
+        const watchMatch = (watchLink?.getAttribute('href') || '').match(/\/watch\/([^/?#]+)/i);
+        if (watchMatch) slug = watchMatch[1];
+      }
+
+      if (!slug) {
+        const pathMatch = (location.pathname || '').match(/\/watch\/([^/?#]+)/i);
+        if (pathMatch) slug = pathMatch[1];
+      }
+
+      if (creator && description) return `${creator} - ${description}`;
+      if (description) return description;
+      if (creator && tags.length > 0) return `${creator} - ${tags.join(', ')}`;
+      if (slug) {
+        const readable = humanizeSlug(slug);
+        if (readable && !isGenericContentTitle(readable)) return readable;
+      }
+      if (creator) return creator;
+      if (tags.length > 0) return tags.join(', ');
+    }
+
+    // Reddit
+    if (/(^|\.)reddit\.com$/i.test(host)) {
+      const post = video.closest('shreddit-post');
+      if (post) {
+        const attrTitle = normalizeText(post.getAttribute('post-title') || '');
+        if (attrTitle && !isGenericContentTitle(attrTitle)) return attrTitle;
+        const slotEl = post.querySelector('[slot="title"], h1');
+        const slotTitle = normalizeText(slotEl?.textContent || '');
+        if (slotTitle && !isGenericContentTitle(slotTitle)) return slotTitle;
+      }
+    }
+
+    // Generic HTML5 / Any site
+    for (const attr of ['title', 'aria-label', 'data-title', 'data-video-title']) {
+      const val = normalizeText(video.getAttribute(attr) || '');
+      if (val && !isGenericContentTitle(val)) return val;
+    }
+
+    const enclosing = video.closest('article, figure, [role="article"]');
+    if (enclosing) {
+      const heading = enclosing.querySelector('h1, h2, figcaption, [itemprop="name"]');
+      const headingText = normalizeText(heading?.innerText || heading?.textContent || '');
+      if (headingText && !isGenericContentTitle(headingText)) return headingText;
+    }
+
+    return '';
+  }
 
   function getSafePageTitle() {
-    const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute('content');
-    const raw = (ogTitle && ogTitle.trim()) || document.title || '';
-    if (raw) return raw;
+    const spaNavigated = location.href !== initialPageUrl;
+
+    // 1. Live DOM heading (skip generic site header h1s)
+    for (const selector of ['ytd-watch-metadata h1', '#title h1', 'h1']) {
+      const nodes = document.querySelectorAll(selector);
+      for (const node of nodes) {
+        const text = normalizeText(node?.innerText || node?.textContent || '');
+        if (text && !isGenericContentTitle(text)) {
+          return text;
+        }
+      }
+    }
+
+    // 2. JSON-LD VideoObject.name (only before SPA navigation so stale metadata never wins)
+    if (!spaNavigated) {
+      const ldTitle = getJsonLdVideoTitle();
+      if (ldTitle) return ldTitle;
+    }
+
+    // 3. Live document.title
+    const docTitle = normalizeText(document.title || '');
+    if (docTitle && !isGenericContentTitle(docTitle)) {
+      return docTitle;
+    }
+
+    // 4. og:title / twitter:title ONLY before SPA navigation
+    if (!spaNavigated) {
+      for (const selector of ['meta[property="og:title"]', 'meta[name="twitter:title"]']) {
+        const metaTitle = normalizeText(document.querySelector(selector)?.getAttribute('content') || '');
+        if (metaTitle && !isGenericContentTitle(metaTitle)) {
+          return metaTitle;
+        }
+      }
+    }
+
+    // 5. Cross-frame top document title
     try {
       if (window.top && window.top !== window && window.top.document?.title) {
-        return window.top.document.title;
+        const topTitle = normalizeText(window.top.document.title);
+        if (topTitle && !isGenericContentTitle(topTitle)) {
+          return topTitle;
+        }
       }
     } catch {
       // Cross-origin top frame: ignore safely
     }
-    return location.hostname;
+
+    return docTitle || '';
   }
 
   function getPageThumbnail() {
@@ -123,6 +376,54 @@
     return found;
   }
 
+  function getVisibleArea(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return 0;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (rect.width <= 0 || rect.height <= 0 || vw <= 0 || vh <= 0) return 0;
+    const left = Math.max(0, rect.left);
+    const top = Math.max(0, rect.top);
+    const right = Math.min(vw, rect.right);
+    const bottom = Math.min(vh, rect.bottom);
+    const w = Math.max(0, right - left);
+    const h = Math.max(0, bottom - top);
+    return w * h;
+  }
+
+  function pickActiveVideo(videoElements) {
+    if (!Array.isArray(videoElements) || videoElements.length === 0) return null;
+
+    let bestPlaying = null;
+    let bestPlayingArea = -1;
+    let bestVisible = null;
+    let bestVisibleArea = 0;
+    let firstWithWidth = null;
+
+    for (const video of videoElements) {
+      const isPlaying = !video.paused && !video.ended && video.readyState > 2;
+      const area = getVisibleArea(video);
+      if (isPlaying && area > bestPlayingArea) {
+        bestPlaying = video;
+        bestPlayingArea = area;
+      }
+      if (area > bestVisibleArea) {
+        bestVisible = video;
+        bestVisibleArea = area;
+      }
+      if (!firstWithWidth && (video.videoWidth || 0) > 0) {
+        firstWithWidth = video;
+      }
+    }
+
+    return bestPlaying || bestVisible || firstWithWidth || null;
+  }
+
+  function getQuickActiveTitle() {
+    const activeVideo = pickActiveVideo(collectVideosRecursive(document));
+    return activeVideo ? extractTitleForVideo(activeVideo) : '';
+  }
+
   function scanVideos() {
     const videos = [];
     const seen = new Set();
@@ -130,6 +431,8 @@
     let activeMeta = null;
 
     const videoElements = collectVideosRecursive(document);
+    const activeVideo = pickActiveVideo(videoElements);
+
     for (const video of videoElements) {
       const width = video.videoWidth || 0;
       const height = video.videoHeight || 0;
@@ -137,9 +440,18 @@
       const isPlaying = !video.paused && !video.ended && video.readyState > 2;
       const poster = video.poster || null;
       const frameThumbnail = captureVideoFrame(video);
+      const videoTitle = extractTitleForVideo(video);
 
-      if (!activeMeta && (width > 0 || isPlaying)) {
-        activeMeta = { width, height, duration, isPlaying, poster, frameThumbnail };
+      if (video === activeVideo) {
+        activeMeta = {
+          width,
+          height,
+          duration,
+          isPlaying,
+          poster,
+          frameThumbnail,
+          ...(videoTitle ? { title: videoTitle } : {})
+        };
       }
 
       const candidateSrcs = [];
@@ -168,7 +480,8 @@
           duration,
           isPlaying,
           poster,
-          frameThumbnail
+          frameThumbnail,
+          ...(videoTitle ? { title: videoTitle } : {})
         });
       }
     }
@@ -246,6 +559,7 @@
           kind,
           mimeType,
           pageTitle: getSafePageTitle(),
+          activeTitle: getQuickActiveTitle(),
           referer: location.href
         }
       });
@@ -276,7 +590,8 @@
         type: 'PAGE_MSE_UPDATED',
         payload: {
           stream,
-          pageTitle: getSafePageTitle()
+          pageTitle: getSafePageTitle(),
+          activeTitle: getQuickActiveTitle()
         }
       });
       return;
@@ -416,6 +731,14 @@
       }
       mutationObserver = null;
     }
+    if (titleObserver) {
+      try {
+        titleObserver.disconnect();
+      } catch {
+        // Ignore
+      }
+      titleObserver = null;
+    }
     pendingExports.clear();
     try {
       chrome.runtime.onMessage.removeListener(handleMessage);
@@ -428,9 +751,11 @@
 
   const listenerOptions = { capture: true, signal: listenerController.signal };
   document.addEventListener('play', notifyBackground, listenerOptions);
+  document.addEventListener('playing', notifyBackground, listenerOptions);
   document.addEventListener('loadedmetadata', notifyBackground, listenerOptions);
   document.addEventListener('loadeddata', notifyBackground, listenerOptions);
   document.addEventListener('seeked', notifyBackground, listenerOptions);
+  window.addEventListener('popstate', notifyBackground, { signal: listenerController.signal });
   window.addEventListener('message', handlePageHookMessage, { signal: listenerController.signal });
 
   if (typeof MutationObserver !== 'undefined' && document.documentElement) {
@@ -445,6 +770,21 @@
       attributes: true,
       attributeFilter: ['src']
     });
+
+    if (document.head) {
+      let lastObservedTitle = document.title;
+      titleObserver = new MutationObserver(() => {
+        if (document.title !== lastObservedTitle) {
+          lastObservedTitle = document.title;
+          notifyBackground();
+        }
+      });
+      titleObserver.observe(document.head, {
+        childList: true,
+        characterData: true,
+        subtree: true
+      });
+    }
   }
 
   chrome.runtime.onMessage.addListener(handleMessage);
