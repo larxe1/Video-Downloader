@@ -424,6 +424,61 @@
     return activeVideo ? extractTitleForVideo(activeVideo) : '';
   }
 
+  const MAX_DOM_SUBTITLE_TRACKS = 64;
+  const MAX_DOM_SUBTITLE_URL_LENGTH = 4096;
+
+  function extractSubtitleTracks(video) {
+    const tracks = [];
+    const seen = new Set();
+    if (!video || typeof video.querySelectorAll !== 'function') return tracks;
+
+    const trackElements = video.querySelectorAll('track');
+    for (const track of trackElements) {
+      if (tracks.length >= MAX_DOM_SUBTITLE_TRACKS) break;
+      const rawKind = track.getAttribute('kind') || track.kind || 'subtitles';
+      const kind = normalizeText(rawKind).toLowerCase() || 'subtitles';
+      if (kind !== 'subtitles' && kind !== 'captions') continue;
+
+      const rawSrc = (track.getAttribute('src') || track.src || '').trim();
+      if (!rawSrc || /[\u0000-\u001f]/.test(rawSrc)) continue;
+
+      let resolvedUrl = '';
+      try {
+        const parsed = new URL(rawSrc, location.href);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+        if (parsed.username || parsed.password) continue;
+        if (/[\u0000-\u001f]/.test(parsed.href) || parsed.href.length > MAX_DOM_SUBTITLE_URL_LENGTH) {
+          continue;
+        }
+        resolvedUrl = parsed.href;
+      } catch {
+        continue;
+      }
+
+      if (seen.has(resolvedUrl)) continue;
+      seen.add(resolvedUrl);
+
+      const lang = normalizeText(track.getAttribute('srclang') || track.srclang || '');
+      const label =
+        normalizeText(track.getAttribute('label') || track.label || '') ||
+        lang ||
+        (kind === 'captions' ? 'Captions' : 'Subtitles');
+      const isDefault = track.hasAttribute('default') || Boolean(track.default);
+      const idSlug = (lang || kind).toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'sub';
+
+      tracks.push({
+        id: `dom_sub_${tracks.length}_${idSlug}`,
+        lang,
+        label,
+        url: resolvedUrl,
+        kind,
+        ...(isDefault ? { isDefault: true } : {})
+      });
+    }
+
+    return tracks;
+  }
+
   function scanVideos() {
     const videos = [];
     const seen = new Set();
@@ -441,6 +496,7 @@
       const poster = video.poster || null;
       const frameThumbnail = captureVideoFrame(video);
       const videoTitle = extractTitleForVideo(video);
+      const subtitleTracks = extractSubtitleTracks(video);
 
       if (video === activeVideo) {
         activeMeta = {
@@ -450,7 +506,8 @@
           isPlaying,
           poster,
           frameThumbnail,
-          ...(videoTitle ? { title: videoTitle } : {})
+          ...(videoTitle ? { title: videoTitle } : {}),
+          ...(subtitleTracks.length > 0 ? { subtitleTracks } : {})
         };
       }
 
@@ -481,7 +538,8 @@
           isPlaying,
           poster,
           frameThumbnail,
-          ...(videoTitle ? { title: videoTitle } : {})
+          ...(videoTitle ? { title: videoTitle } : {}),
+          subtitleTracks
         });
       }
     }
@@ -703,12 +761,12 @@
     for (const m of mutations) {
       if (m.type === 'attributes') {
         const t = m.target;
-        if (t && (t.tagName === 'VIDEO' || t.tagName === 'SOURCE')) return true;
+        if (t && (t.tagName === 'VIDEO' || t.tagName === 'SOURCE' || t.tagName === 'TRACK')) return true;
         continue;
       }
       for (const node of m.addedNodes) {
         if (node.nodeType !== 1) continue;
-        if (node.tagName === 'VIDEO' || node.tagName === 'SOURCE') return true;
+        if (node.tagName === 'VIDEO' || node.tagName === 'SOURCE' || node.tagName === 'TRACK') return true;
         if (node.shadowRoot || (typeof node.querySelector === 'function' && node.querySelector('video, source'))) {
           return true;
         }

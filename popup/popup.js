@@ -6,12 +6,40 @@ import {
   getNameFromUrl,
   isGenericTitle
 } from '../background/media-utils.js';
+import { createExportPanel } from './export-panel.js';
+import {
+  DEFAULT_LIBRARY_SETTINGS,
+  buildStartPayload,
+  dedupeBatchItems,
+  formatEta,
+  formatFilterReasonLabel,
+  formatHiddenDomains,
+  formatHiddenSummary,
+  formatHistoryDate,
+  formatSpeed,
+  getBatchDedupeKey,
+  getHostnameFromUrl,
+  isBatchEligible,
+  isDomainHidden,
+  normalizeHistoryEntries,
+  normalizeLibrarySettings,
+  normalizeOrganizeBy,
+  partitionMediaItems,
+  validateFilenameTemplate,
+  validateHiddenDomains,
+  validateMinDuration,
+  validateMinSizeMB
+} from './library.js';
 
 const elements = {
   companionBanner: document.getElementById('companion-banner'),
   companionStatusText: document.getElementById('companion-status-text'),
   companionCopyCmdBtn: document.getElementById('companion-copy-cmd-btn'),
   companionRecheckBtn: document.getElementById('companion-recheck-btn'),
+  duplicateConfirm: document.getElementById('duplicate-confirm'),
+  duplicateConfirmText: document.getElementById('duplicate-confirm-text'),
+  duplicateConfirmYes: document.getElementById('duplicate-confirm-yes'),
+  duplicateConfirmNo: document.getElementById('duplicate-confirm-no'),
   videoCount: document.getElementById('video-count'),
   reloadExtBtn: document.getElementById('reload-ext-btn'),
   rescanBtn: document.getElementById('rescan-btn'),
@@ -19,24 +47,556 @@ const elements = {
   jobsSection: document.getElementById('jobs-section'),
   jobsList: document.getElementById('jobs-list'),
   clearJobsBtn: document.getElementById('clear-jobs-btn'),
+  filterBar: document.getElementById('filter-bar'),
+  filterSummary: document.getElementById('filter-summary'),
+  toggleHiddenBtn: document.getElementById('toggle-hidden-btn'),
+  batchBar: document.getElementById('batch-bar'),
+  selectAllBtn: document.getElementById('select-all-btn'),
+  clearSelectionBtn: document.getElementById('clear-selection-btn'),
+  batchDownloadBtn: document.getElementById('batch-download-btn'),
   videosList: document.getElementById('videos-list'),
   emptyState: document.getElementById('empty-state'),
   emptyTitle: document.getElementById('empty-title'),
   emptyDesc: document.getElementById('empty-desc'),
+  optMaxConcurrent: document.getElementById('opt-max-concurrent'),
+  optMaxHeight: document.getElementById('opt-max-height'),
+  optOutputFormat: document.getElementById('opt-output-format'),
+  optAudioLang: document.getElementById('opt-audio-lang'),
+  optSubtitleMode: document.getElementById('opt-subtitle-mode'),
+  optSubtitleLang: document.getElementById('opt-subtitle-lang'),
   optSubfolder: document.getElementById('opt-subfolder'),
   optSaveAs: document.getElementById('opt-save-as'),
   optAutoReload: document.getElementById('opt-auto-reload'),
+  optFilenameTemplate: document.getElementById('opt-filename-template'),
+  optOrganizeBy: document.getElementById('opt-organize-by'),
+  optMinDuration: document.getElementById('opt-min-duration'),
+  optMinSizeMB: document.getElementById('opt-min-size-mb'),
+  optHiddenDomains: document.getElementById('opt-hidden-domains'),
+  optHideAds: document.getElementById('opt-hide-ads'),
+  optHistoryEnabled: document.getElementById('opt-history-enabled'),
+  settingsHint: document.getElementById('settings-hint'),
+  historyDisclosure: document.getElementById('history-disclosure'),
+  historyCount: document.getElementById('history-count'),
+  historyNote: document.getElementById('history-note'),
+  clearHistoryBtn: document.getElementById('clear-history-btn'),
+  historyList: document.getElementById('history-list'),
+  historyEmpty: document.getElementById('history-empty'),
   statusMessage: document.getElementById('status-message')
 };
 
+const DEFAULT_SETTINGS = {
+  maxConcurrent: 2,
+  maxHeight: 0,
+  outputFormat: 'mp4',
+  audioLanguage: '',
+  subtitleMode: 'off',
+  subtitleLanguage: '',
+  saveAs: false,
+  subfolder: 'FreeVideoDownloader',
+  autoReload: true,
+  ...DEFAULT_LIBRARY_SETTINGS
+};
+
+const VALID_MAX_HEIGHTS = new Set([0, 720, 1080, 2160]);
+const VALID_OUTPUT_FORMATS = new Set(['mp4', 'mkv']);
+const VALID_SUBTITLE_MODES = new Set(['off', 'sidecar', 'embed']);
+const BCP47_REGEX = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
+const INVALID_SUBFOLDER_CHARS_REGEX = /[<>:"|?*\x00-\x1f]/;
+
+const DIRECT_POLL_INTERVAL_MS = 1000;
+
 let currentTab = null;
 let latestCompanion = { connected: false };
+let latestSettings = { ...DEFAULT_SETTINGS, hiddenDomains: [] };
+let latestJobs = [];
+let latestHistory = [];
+let latestTabState = null;
 let latestExtensionId = chrome.runtime?.id || '';
+let settingsErrorMessage = '';
+let showHidden = false;
+let pendingConfirm = null;
+let directPollTimer = null;
+let directPollInFlight = false;
+let jobsPollActive = false;
 const inspectedHlsCache = new Map();
 const inspectedDashCache = new Map();
+const pendingJobActions = new Map();
+const videoUiState = new Map();
+const videoCardEntries = new Map();
+const jobElements = new Map();
+const selectedBatchKeys = new Set();
+let renderedBatchEntries = [];
 
 function setStatus(text) {
-  elements.statusMessage.textContent = text;
+  if (elements.statusMessage) {
+    elements.statusMessage.textContent = text;
+  }
+}
+
+function requestUserConfirmation({ text, confirmLabel = 'Confirm', cancelLabel = 'Cancel' }) {
+  if (pendingConfirm) {
+    const prev = pendingConfirm;
+    pendingConfirm = null;
+    prev.resolve(false);
+  }
+
+  if (
+    !elements.duplicateConfirm ||
+    !elements.duplicateConfirmText ||
+    !elements.duplicateConfirmYes ||
+    !elements.duplicateConfirmNo
+  ) {
+    return Promise.resolve(false);
+  }
+
+  const returnFocusEl = (typeof document !== 'undefined' && document.activeElement)
+    ? document.activeElement
+    : null;
+
+  elements.duplicateConfirmText.textContent = text;
+  elements.duplicateConfirmYes.textContent = confirmLabel;
+  elements.duplicateConfirmNo.textContent = cancelLabel;
+  elements.duplicateConfirm.hidden = false;
+
+  if (typeof elements.duplicateConfirm.scrollIntoView === 'function') {
+    elements.duplicateConfirm.scrollIntoView({ block: 'nearest' });
+  }
+  if (typeof elements.duplicateConfirmNo.focus === 'function') {
+    elements.duplicateConfirmNo.focus();
+  }
+
+  return new Promise((resolve) => {
+    pendingConfirm = {
+      resolve: (accepted) => {
+        if (elements.duplicateConfirm) {
+          elements.duplicateConfirm.hidden = true;
+        }
+        if (
+          returnFocusEl &&
+          returnFocusEl.parentNode &&
+          !returnFocusEl.hidden &&
+          !returnFocusEl.disabled &&
+          typeof returnFocusEl.focus === 'function'
+        ) {
+          returnFocusEl.focus();
+        }
+        resolve(Boolean(accepted));
+      }
+    };
+  });
+}
+
+function settlePendingConfirmation(accepted) {
+  if (!pendingConfirm) return;
+  const active = pendingConfirm;
+  pendingConfirm = null;
+  active.resolve(accepted);
+}
+
+export async function startDownload(payload) {
+  const res = await chrome.runtime.sendMessage(payload);
+  if (res && !res.ok && res.duplicate) {
+    const isBatch = payload?.type === 'START_BATCH';
+    const promptText = res.error
+      || (isBatch
+        ? 'One or more videos in this batch were already started or saved. Download the batch again?'
+        : 'This video was already started or saved. Download again?');
+    const confirmed = await requestUserConfirmation({
+      text: promptText,
+      confirmLabel: 'Download again',
+      cancelLabel: 'Cancel'
+    });
+    if (!confirmed) {
+      return res;
+    }
+    return chrome.runtime.sendMessage({
+      ...payload,
+      allowDuplicate: true
+    });
+  }
+  return res;
+}
+
+function normalizeMaxConcurrent(value) {
+  const num = Number.parseInt(value, 10);
+  if (!Number.isFinite(num)) return DEFAULT_SETTINGS.maxConcurrent;
+  return Math.min(4, Math.max(1, num));
+}
+
+function normalizeMaxHeight(value) {
+  const num = Number.parseInt(value, 10);
+  return VALID_MAX_HEIGHTS.has(num) ? num : DEFAULT_SETTINGS.maxHeight;
+}
+
+function normalizeOutputFormat(value) {
+  const str = String(value || '').toLowerCase();
+  return VALID_OUTPUT_FORMATS.has(str) ? str : DEFAULT_SETTINGS.outputFormat;
+}
+
+function normalizeSubtitleMode(value) {
+  const str = String(value || '').toLowerCase();
+  return VALID_SUBTITLE_MODES.has(str) ? str : DEFAULT_SETTINGS.subtitleMode;
+}
+
+function normalizeSettings(raw = {}) {
+  return {
+    maxConcurrent: normalizeMaxConcurrent(raw.maxConcurrent),
+    maxHeight: normalizeMaxHeight(raw.maxHeight),
+    outputFormat: normalizeOutputFormat(raw.outputFormat),
+    audioLanguage: typeof raw.audioLanguage === 'string' ? raw.audioLanguage.trim() : '',
+    subtitleMode: normalizeSubtitleMode(raw.subtitleMode),
+    subtitleLanguage: typeof raw.subtitleLanguage === 'string' ? raw.subtitleLanguage.trim() : '',
+    saveAs: Boolean(raw.saveAs),
+    subfolder: typeof raw.subfolder === 'string' ? raw.subfolder.trim() : DEFAULT_SETTINGS.subfolder,
+    autoReload: raw.autoReload !== false,
+    ...normalizeLibrarySettings(raw)
+  };
+}
+
+function validateSubfolder(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return { ok: true, value: '' };
+  }
+  if (/^[a-zA-Z]:/.test(trimmed) || /^[\\/]/.test(trimmed)) {
+    return { ok: false, error: 'Use a relative subfolder under Downloads (no drive or leading slash).' };
+  }
+  if (INVALID_SUBFOLDER_CHARS_REGEX.test(trimmed)) {
+    return { ok: false, error: 'Subfolder cannot contain <>:"|?* or control characters.' };
+  }
+  const normalizedParts = [];
+  for (const rawPart of trimmed.split(/[\\/]+/)) {
+    const part = rawPart.trim();
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      return { ok: false, error: 'Subfolder cannot contain .. path segments.' };
+    }
+    const cleaned = part.replace(/[. ]+$/g, '');
+    if (!cleaned) {
+      return { ok: false, error: 'Subfolder name is invalid.' };
+    }
+    normalizedParts.push(cleaned);
+  }
+  return { ok: true, value: normalizedParts.join('/') };
+}
+
+function validateLanguageTag(raw, fieldLabel) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return { ok: true, value: '' };
+  }
+  if (!BCP47_REGEX.test(trimmed)) {
+    return {
+      ok: false,
+      error: `${fieldLabel} must be a BCP47 code like en, es, ja, or en-US (blank for Auto).`
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function getEffectiveSubtitleMode(overrideMode = '') {
+  if (overrideMode && VALID_SUBTITLE_MODES.has(overrideMode)) {
+    return overrideMode;
+  }
+  return normalizeSubtitleMode(latestSettings.subtitleMode);
+}
+
+function getStreamFormatLabel() {
+  return latestSettings.outputFormat === 'mkv' && latestCompanion.connected ? 'MKV' : 'MP4';
+}
+
+function formatSubtitleModeLabel(mode) {
+  if (mode === 'sidecar') return 'Separate file';
+  if (mode === 'embed') return 'Embed';
+  return 'Off';
+}
+
+function formatStartFeedback(res, fallbackLabel) {
+  const target = res?.filename || fallbackLabel || 'video';
+  if (res?.queued) {
+    return {
+      statusText: `Queued ${target}`,
+      buttonText: 'Queued'
+    };
+  }
+  return {
+    statusText: `Downloading ${target}`,
+    buttonText: 'Started'
+  };
+}
+
+function getVideoItemKey(item) {
+  if (item?.id) return String(item.id);
+  return `${item?.kind || 'media'}:${item?.url || item?.streamId || ''}`;
+}
+
+function getVideoUiState(item) {
+  const key = getVideoItemKey(item);
+  if (!videoUiState.has(key)) {
+    videoUiState.set(key, {
+      variantsOpen: false,
+      exportOpen: false,
+      selectedVariantUrl: '',
+      selectedVideoTrackId: '',
+      selectedAudioTrackId: '',
+      selectedSubtitleMode: '',
+      selectedSubtitleTrackId: ''
+    });
+  }
+  return videoUiState.get(key);
+}
+
+function getMatchingHlsAudioOptions(parsed, variant) {
+  const audioTracks = Array.isArray(parsed?.audioTracks) ? parsed.audioTracks : [];
+  if (audioTracks.length === 0) return [];
+
+  const targetGroup = variant?.audioGroupId || '';
+  const anyVariantHasGroup = Array.isArray(parsed?.variants)
+    && parsed.variants.some((v) => Boolean(v?.audioGroupId));
+
+  const options = [];
+  for (let i = 0; i < audioTracks.length; i += 1) {
+    const track = audioTracks[i];
+    if (!track || !track.uri) continue;
+    if (targetGroup) {
+      if (track.groupId === targetGroup) {
+        options.push({ value: String(i), track });
+      }
+    } else if (!anyVariantHasGroup || variant?.hasSeparateAudio) {
+      if (!track.groupId || !anyVariantHasGroup) {
+        options.push({ value: String(i), track });
+      }
+    }
+  }
+  return options;
+}
+
+function getMatchingSubtitleOptions(subtitleTracks, targetGroupId = '') {
+  const tracks = Array.isArray(subtitleTracks) ? subtitleTracks : [];
+  if (tracks.length === 0) return [];
+
+  const anyTrackHasGroup = tracks.some((t) => Boolean(t?.groupId));
+  const options = [];
+  for (const track of tracks) {
+    if (!track) continue;
+    const id = track.id != null ? String(track.id) : '';
+    if (!id) continue;
+    if (targetGroupId) {
+      if (track.groupId === targetGroupId) {
+        options.push({ value: id, track });
+      }
+    } else if (!anyTrackHasGroup || !track.groupId) {
+      options.push({ value: id, track });
+    }
+  }
+  return options;
+}
+
+function formatHlsAudioLabel(track, index) {
+  const parts = [];
+  const name = (track?.name || '').trim() || `Audio ${index + 1}`;
+  const lang = (track?.language || '').trim();
+  parts.push(lang && !name.toLowerCase().includes(lang.toLowerCase()) ? `${name} (${lang})` : name);
+  if (track?.isDefault) parts.push('Default');
+  return parts.join(' · ');
+}
+
+function formatDashAudioLabel(track, index) {
+  const parts = [];
+  const lang = (track?.lang || '').trim();
+  parts.push(lang || `Audio ${index + 1}`);
+  if (track?.bandwidth > 0) {
+    parts.push(`${Math.round(track.bandwidth / 1000)} kbps`);
+  }
+  return parts.join(' · ');
+}
+
+function formatSubtitleLabel(track, index) {
+  const label = (track?.label || '').trim();
+  const lang = (track?.lang || '').trim();
+  if (label && lang && !label.toLowerCase().includes(lang.toLowerCase())) {
+    return `${label} (${lang})`;
+  }
+  return label || lang || `Subtitle ${index + 1}`;
+}
+
+function formatVariantOptionLabel(variant, totalDuration) {
+  const est = formatBytes(
+    variant.estimatedSizeBytes || estimateHlsBytes(variant.bandwidth, totalDuration)
+  );
+  const label = variant.qualityLabel || (variant.height ? `${variant.height}p` : 'Video');
+  return est ? `${label} (~${est})` : label;
+}
+
+function appendSubtitlePayload(payload, uiState, matchingSubOptions, { allowEmbed = true } = {}) {
+  let modeOverride = VALID_SUBTITLE_MODES.has(uiState.selectedSubtitleMode)
+    ? uiState.selectedSubtitleMode
+    : '';
+  if (!allowEmbed && modeOverride === 'embed') {
+    modeOverride = 'sidecar';
+  }
+  if (modeOverride) {
+    payload.subtitleMode = modeOverride;
+  }
+  const rawEffective = getEffectiveSubtitleMode(modeOverride);
+  const effectiveMode = !allowEmbed && rawEffective === 'embed' ? 'sidecar' : rawEffective;
+  if (
+    effectiveMode !== 'off' &&
+    uiState.selectedSubtitleTrackId &&
+    matchingSubOptions.some((opt) => opt.value === uiState.selectedSubtitleTrackId)
+  ) {
+    payload.subtitleTrackId = uiState.selectedSubtitleTrackId;
+  }
+}
+
+function createControlRow(labelText, controlEl) {
+  const row = document.createElement('div');
+  row.className = 'variant-control-row';
+  const label = document.createElement('label');
+  label.className = 'variant-control-label';
+  label.textContent = labelText;
+  if (controlEl.id) {
+    label.setAttribute('for', controlEl.id);
+  }
+  row.appendChild(label);
+  row.appendChild(controlEl);
+  return row;
+}
+
+function populateSelectOptions(selectEl, defaultLabel, items, selectedValue) {
+  selectEl.replaceChildren();
+  if (defaultLabel !== null) {
+    const defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = defaultLabel;
+    selectEl.appendChild(defOpt);
+  }
+  for (const item of items) {
+    const opt = document.createElement('option');
+    opt.value = item.value;
+    opt.textContent = item.label;
+    selectEl.appendChild(opt);
+  }
+  const hasMatch = items.some((item) => item.value === selectedValue);
+  selectEl.value = hasMatch ? selectedValue : (defaultLabel !== null ? '' : (items[0]?.value || ''));
+  return selectEl.value;
+}
+
+function createSubtitleControls(uiState, initialOptions, ariaPrefix = '', { allowEmbed = true } = {}) {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'variant-controls';
+
+  const modeSelect = document.createElement('select');
+  modeSelect.className = 'field-control variant-select';
+  modeSelect.setAttribute('aria-label', `${ariaPrefix}Subtitle mode`.trim());
+
+  const getDefaultModeOptionLabel = () => {
+    const globalMode = normalizeSubtitleMode(latestSettings.subtitleMode);
+    if (!allowEmbed && globalMode === 'embed') {
+      return 'Use default (Separate file fallback)';
+    }
+    return `Use default (${formatSubtitleModeLabel(globalMode)})`;
+  };
+
+  const defaultModeOpt = document.createElement('option');
+  defaultModeOpt.value = '';
+  defaultModeOpt.textContent = getDefaultModeOptionLabel();
+  modeSelect.appendChild(defaultModeOpt);
+
+  const modeItems = [
+    { value: 'off', label: 'Off' },
+    { value: 'sidecar', label: 'Separate file' },
+    ...(allowEmbed ? [{ value: 'embed', label: 'Embed (Companion)' }] : [])
+  ];
+  for (const item of modeItems) {
+    const opt = document.createElement('option');
+    opt.value = item.value;
+    opt.textContent = item.label;
+    modeSelect.appendChild(opt);
+  }
+  if (!allowEmbed && uiState.selectedSubtitleMode === 'embed') {
+    uiState.selectedSubtitleMode = 'sidecar';
+  }
+  modeSelect.value = VALID_SUBTITLE_MODES.has(uiState.selectedSubtitleMode)
+    ? uiState.selectedSubtitleMode
+    : '';
+
+  const trackSelect = document.createElement('select');
+  trackSelect.className = 'field-control variant-select';
+  trackSelect.setAttribute('aria-label', `${ariaPrefix}Subtitle track`.trim());
+
+  const hintEl = document.createElement('p');
+  hintEl.className = 'variant-note';
+  hintEl.hidden = true;
+
+  let currentOptions = initialOptions;
+
+  const syncTrackAndHint = () => {
+    const rawEffective = getEffectiveSubtitleMode(uiState.selectedSubtitleMode);
+    const effectiveMode = !allowEmbed && rawEffective === 'embed' ? 'sidecar' : rawEffective;
+    trackSelect.disabled = effectiveMode === 'off' || currentOptions.length === 0;
+    if (allowEmbed && effectiveMode === 'embed' && !latestCompanion.connected) {
+      hintEl.className = 'variant-note';
+      hintEl.textContent = 'Embedding subtitles requires FFmpeg Companion.';
+      hintEl.hidden = false;
+    } else if (effectiveMode === 'off') {
+      hintEl.className = 'variant-note is-muted';
+      hintEl.textContent = allowEmbed
+        ? 'Choose Separate file or Embed to include subtitles.'
+        : 'Choose Separate file to include subtitles.';
+      hintEl.hidden = false;
+    } else {
+      hintEl.textContent = '';
+      hintEl.hidden = true;
+    }
+  };
+
+  const syncSettings = () => {
+    defaultModeOpt.textContent = getDefaultModeOptionLabel();
+    syncTrackAndHint();
+  };
+
+  const setOptions = (options) => {
+    currentOptions = options;
+    const mapped = options.map((opt, idx) => ({
+      value: opt.value,
+      label: formatSubtitleLabel(opt.track, idx)
+    }));
+    uiState.selectedSubtitleTrackId = populateSelectOptions(
+      trackSelect,
+      'Default / Auto',
+      mapped,
+      uiState.selectedSubtitleTrackId
+    );
+    wrapper.hidden = options.length === 0;
+    syncTrackAndHint();
+  };
+
+  modeSelect.addEventListener('change', () => {
+    const nextVal = VALID_SUBTITLE_MODES.has(modeSelect.value) ? modeSelect.value : '';
+    uiState.selectedSubtitleMode = !allowEmbed && nextVal === 'embed' ? 'sidecar' : nextVal;
+    syncTrackAndHint();
+  });
+
+  trackSelect.addEventListener('change', () => {
+    uiState.selectedSubtitleTrackId = trackSelect.value;
+    syncTrackAndHint();
+  });
+
+  wrapper.appendChild(createControlRow('Subtitles', modeSelect));
+  wrapper.appendChild(createControlRow('Subtitle track', trackSelect));
+  wrapper.appendChild(hintEl);
+
+  setOptions(initialOptions);
+
+  return {
+    element: wrapper,
+    modeSelect,
+    trackSelect,
+    setOptions,
+    syncSettings,
+    getOptions: () => currentOptions
+  };
 }
 
 function getHostname(rawUrl) {
@@ -186,6 +746,14 @@ function createMediaThumbnail(item, tabMeta) {
   return thumb;
 }
 
+function syncOpenVariantControls() {
+  for (const entry of videoCardEntries.values()) {
+    if (typeof entry.syncSettings === 'function') {
+      entry.syncSettings();
+    }
+  }
+}
+
 function renderCompanionBanner(companion, extensionId) {
   latestCompanion = companion || { connected: false };
   if (extensionId) latestExtensionId = extensionId;
@@ -207,92 +775,378 @@ function renderCompanionBanner(companion, extensionId) {
       : 'Built-in MP4 mode active — install FFmpeg Companion for DASH, dual-audio & large files';
     elements.companionCopyCmdBtn.hidden = false;
   }
+
+  syncOpenVariantControls();
+}
+
+function isLegacyJobCancellable(job) {
+  return ['queued', 'preparing', 'downloading', 'assembling', 'remuxing', 'paused', 'interrupted'].includes(
+    job?.status
+  );
+}
+
+function shouldShowJobProgress(job) {
+  if (['preparing', 'downloading', 'assembling', 'remuxing', 'saving', 'paused'].includes(job.status)) {
+    return true;
+  }
+  return job.status === 'interrupted' && Number(job.progress) > 0 && Number(job.progress) < 100;
+}
+
+function buildJobStatusInfo(job) {
+  const sizeStr = formatBytes(job.bytesDownloaded);
+  if (job.status === 'queued') {
+    return {
+      text: job.note || 'Queued — waiting for an open slot…',
+      className: 'job-meta'
+    };
+  }
+  if (job.status === 'paused') {
+    const progressPart = Number(job.progress) > 0 ? `${job.progress}%` : '';
+    const parts = [job.note || 'Paused', progressPart, sizeStr].filter(Boolean);
+    return {
+      text: parts.join(' · '),
+      className: 'job-meta'
+    };
+  }
+  if (job.status === 'interrupted') {
+    return {
+      text: job.note || job.error || 'Interrupted — resume if available or retry.',
+      className: 'job-warn'
+    };
+  }
+  if (job.status === 'preparing') {
+    return {
+      text: job.note || (job.kind === 'direct' ? 'Preparing download…' : 'Reading stream playlist…'),
+      className: 'job-meta'
+    };
+  }
+  if (job.status === 'downloading') {
+    const speedStr = formatSpeed(job.speedBps);
+    const etaStr = formatEta(job.etaSeconds);
+    const extraParts = [
+      sizeStr,
+      speedStr,
+      etaStr ? `ETA ${etaStr}` : ''
+    ].filter(Boolean);
+    const suffix = extraParts.length > 0 ? ` · ${extraParts.join(' · ')}` : '';
+    if (job.totalSegments > 0) {
+      return {
+        text: `Downloading ${job.completedSegments}/${job.totalSegments} parts (${job.progress || 0}%)${suffix}`,
+        className: 'job-meta'
+      };
+    }
+    const pct = Number(job.progress) > 0 ? ` (${job.progress}%)` : '…';
+    return {
+      text: `Downloading${pct}${suffix}`,
+      className: 'job-meta'
+    };
+  }
+  if (job.status === 'assembling') {
+    return {
+      text: job.note || `Combining segments…${sizeStr ? ` · ${sizeStr}` : ''}`,
+      className: 'job-meta'
+    };
+  }
+  if (job.status === 'remuxing') {
+    return {
+      text: job.note || 'Remuxing stream…',
+      className: 'job-meta'
+    };
+  }
+  if (job.status === 'saving') {
+    return {
+      text: job.note || 'Saving to Downloads…',
+      className: 'job-meta'
+    };
+  }
+  if (job.status === 'completed') {
+    const parts = [job.note || 'Saved to Downloads', sizeStr].filter(Boolean);
+    return {
+      text: parts.join(' · '),
+      className: 'job-meta'
+    };
+  }
+  if (job.status === 'cancelled') {
+    return {
+      text: job.note || 'Cancelled',
+      className: 'job-meta'
+    };
+  }
+  if (job.status === 'error') {
+    return {
+      text: job.error || 'Download failed.',
+      className: 'job-error'
+    };
+  }
+  return {
+    text: job.note || '',
+    className: 'job-meta'
+  };
+}
+
+async function runJobAction(jobId, action, messageType, successText, fallbackError) {
+  if (!jobId || pendingJobActions.has(jobId)) return;
+  pendingJobActions.set(jobId, action);
+  syncJobActionButtons(jobId);
+  try {
+    const res = await chrome.runtime.sendMessage({ type: messageType, jobId });
+    if (res?.ok) {
+      setStatus(successText);
+    } else {
+      setStatus(res?.error || fallbackError);
+    }
+  } catch (err) {
+    setStatus(err?.message || fallbackError);
+  } finally {
+    pendingJobActions.delete(jobId);
+    syncJobActionButtons(jobId);
+    refreshState({ jobsOnly: true }).catch(() => {});
+  }
+}
+
+function syncJobActionButtons(jobId) {
+  const entry = jobElements.get(jobId);
+  if (!entry) return;
+  const busy = pendingJobActions.has(jobId);
+  entry.pauseBtn.disabled = busy;
+  entry.resumeBtn.disabled = busy;
+  entry.cancelBtn.disabled = busy;
+}
+
+function createJobCardEntry(jobId) {
+  const li = document.createElement('li');
+  li.className = 'job-card';
+  li.dataset.jobId = jobId;
+
+  const topRow = document.createElement('div');
+  topRow.className = 'job-row';
+
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'job-title-wrap';
+
+  const name = document.createElement('span');
+  name.className = 'job-name';
+
+  const kindBadge = document.createElement('span');
+  kindBadge.className = 'badge job-kind-badge';
+  kindBadge.hidden = true;
+
+  titleWrap.appendChild(name);
+  titleWrap.appendChild(kindBadge);
+
+  const actions = document.createElement('div');
+  actions.className = 'job-actions';
+
+  const pauseBtn = document.createElement('button');
+  pauseBtn.type = 'button';
+  pauseBtn.className = 'btn btn-ghost btn-xs';
+  pauseBtn.textContent = 'Pause';
+  pauseBtn.hidden = true;
+  pauseBtn.addEventListener('click', () => {
+    runJobAction(jobId, 'pause', 'PAUSE_DOWNLOAD', 'Download paused.', 'Could not pause download.');
+  });
+
+  const resumeBtn = document.createElement('button');
+  resumeBtn.type = 'button';
+  resumeBtn.className = 'btn btn-ghost btn-xs';
+  resumeBtn.textContent = 'Resume';
+  resumeBtn.hidden = true;
+  resumeBtn.addEventListener('click', () => {
+    runJobAction(jobId, 'resume', 'RESUME_DOWNLOAD', 'Download resumed.', 'Could not resume download.');
+  });
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'btn btn-ghost btn-xs';
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.hidden = true;
+  cancelBtn.addEventListener('click', () => {
+    runJobAction(jobId, 'cancel', 'CANCEL_HLS_DOWNLOAD', 'Download cancelled.', 'Could not cancel download.');
+  });
+
+  actions.appendChild(pauseBtn);
+  actions.appendChild(resumeBtn);
+  actions.appendChild(cancelBtn);
+
+  topRow.appendChild(titleWrap);
+  topRow.appendChild(actions);
+
+  const progress = document.createElement('progress');
+  progress.max = 100;
+  progress.hidden = true;
+
+  const meta = document.createElement('div');
+  meta.className = 'job-meta';
+
+  const warning = document.createElement('div');
+  warning.className = 'job-warning';
+  warning.hidden = true;
+
+  li.appendChild(topRow);
+  li.appendChild(progress);
+  li.appendChild(meta);
+  li.appendChild(warning);
+
+  return { li, name, kindBadge, pauseBtn, resumeBtn, cancelBtn, progress, meta, warning };
+}
+
+function updateJobCardEntry(entry, job) {
+  if (entry.rateExpiry != null) {
+    clearTimeout(entry.rateExpiry);
+    entry.rateExpiry = null;
+  }
+  // Segment updates are event driven. Expire an old estimate even if a
+  // stalled transfer never emits a new progress event.
+  if (job.status === 'downloading' && job.speedBps && job.downloadId == null && job.updatedAt) {
+    entry.rateExpiry = setTimeout(() => {
+      entry.meta.textContent = buildJobStatusInfo({...job, speedBps:null, etaSeconds:null}).text;
+    }, Math.max(0, job.updatedAt + 5000 - Date.now()));
+  }
+  const shortFilename = job.filename?.split('/').pop() || 'Video download';
+  if (entry.name.textContent !== shortFilename) {
+    entry.name.textContent = shortFilename;
+  }
+  const fullPath = job.outputPath || job.filename || '';
+  if (entry.name.title !== fullPath) {
+    entry.name.title = fullPath;
+  }
+
+  const kindText = typeof job.kind === 'string' && job.kind ? job.kind.toUpperCase() : '';
+  entry.kindBadge.hidden = !kindText;
+  if (kindText && entry.kindBadge.textContent !== kindText) {
+    entry.kindBadge.textContent = kindText;
+  }
+
+  const canPause = job.canPause === true;
+  const canResume = job.canResume === true;
+  const canCancel = typeof job.canCancel === 'boolean' ? job.canCancel : isLegacyJobCancellable(job);
+
+  entry.pauseBtn.hidden = !canPause;
+  entry.resumeBtn.hidden = !canResume;
+  entry.cancelBtn.hidden = !canCancel;
+
+  entry.pauseBtn.setAttribute('aria-label', `Pause download ${shortFilename}`);
+  entry.resumeBtn.setAttribute('aria-label', `Resume download ${shortFilename}`);
+  entry.cancelBtn.setAttribute('aria-label', `Cancel download ${shortFilename}`);
+
+  syncJobActionButtons(job.id);
+
+  const showProgress = shouldShowJobProgress(job);
+  entry.progress.hidden = !showProgress;
+  if (showProgress) {
+    if (job.status === 'remuxing') {
+      entry.progress.removeAttribute('value');
+    } else {
+      entry.progress.value = job.progress || 0;
+    }
+  }
+
+  const statusInfo = buildJobStatusInfo(job);
+  if (entry.meta.className !== statusInfo.className) {
+    entry.meta.className = statusInfo.className;
+  }
+  if (entry.meta.textContent !== statusInfo.text) {
+    entry.meta.textContent = statusInfo.text;
+  }
+
+  const warnText = typeof job.warning === 'string' ? job.warning.trim() : '';
+  entry.warning.hidden = !warnText;
+  if (entry.warning.textContent !== warnText) {
+    entry.warning.textContent = warnText;
+  }
+}
+
+function stopDirectJobPolling() {
+  jobsPollActive = false;
+  if (directPollTimer !== null) {
+    if (typeof clearTimeout === 'function') {
+      clearTimeout(directPollTimer);
+    }
+    directPollTimer = null;
+  }
+}
+
+function hasActiveDownloadingDirectJob(jobs) {
+  if (!Array.isArray(jobs)) return false;
+  return jobs.some((job) => job && job.kind === 'direct' && job.status === 'downloading');
+}
+
+function scheduleDirectJobPolling(jobs) {
+  const isVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  const shouldPoll = isVisible && !elements.jobsSection.hidden && hasActiveDownloadingDirectJob(jobs);
+  if (!shouldPoll) {
+    stopDirectJobPolling();
+    return;
+  }
+  jobsPollActive = true;
+  if (directPollTimer !== null || directPollInFlight) return;
+  if (typeof setTimeout !== 'function') return;
+
+  directPollTimer = setTimeout(async () => {
+    directPollTimer = null;
+    if (!jobsPollActive) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      stopDirectJobPolling();
+      return;
+    }
+    directPollInFlight = true;
+    try {
+      await refreshState({ jobsOnly: true });
+    } catch {
+      // Ignore transient poll errors; next tick reschedules only if active direct job remains
+    } finally {
+      directPollInFlight = false;
+      if (jobsPollActive) {
+        scheduleDirectJobPolling(latestJobs);
+      }
+    }
+  }, DIRECT_POLL_INTERVAL_MS);
 }
 
 function renderJobs(jobs) {
-  elements.jobsList.replaceChildren();
-  if (!jobs || jobs.length === 0) {
+  const list = Array.isArray(jobs) ? jobs : [];
+  latestJobs = list;
+  if (list.length === 0) {
+    for (const entry of jobElements.values()) {
+      if (entry.rateExpiry != null) clearTimeout(entry.rateExpiry);
+    }
+    elements.jobsList.replaceChildren();
+    jobElements.clear();
     elements.jobsSection.hidden = true;
+    stopDirectJobPolling();
     return;
   }
 
   elements.jobsSection.hidden = false;
-  for (const job of jobs) {
-    const li = document.createElement('li');
-    li.className = 'job-card';
+  const activeIds = new Set();
 
-    const topRow = document.createElement('div');
-    topRow.className = 'job-row';
+  for (let i = 0; i < list.length; i += 1) {
+    const job = list[i];
+    if (!job || !job.id) continue;
+    activeIds.add(job.id);
 
-    const name = document.createElement('span');
-    name.className = 'job-name';
-    const shortFilename = job.filename?.split('/').pop() || 'Video stream';
-    name.textContent = shortFilename;
-    if (job.outputPath || job.filename) {
-      name.title = job.outputPath || job.filename;
+    let entry = jobElements.get(job.id);
+    if (!entry) {
+      entry = createJobCardEntry(job.id);
+      jobElements.set(job.id, entry);
     }
+    updateJobCardEntry(entry, job);
 
-    topRow.appendChild(name);
-
-    const isActive = ['preparing', 'downloading', 'assembling', 'remuxing', 'saving'].includes(
-      job.status
-    );
-    if (isActive && job.status !== 'saving') {
-      const cancelBtn = document.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'btn btn-ghost btn-xs';
-      cancelBtn.textContent = 'Cancel';
-      cancelBtn.setAttribute('aria-label', `Cancel download ${shortFilename}`);
-      cancelBtn.addEventListener('click', async () => {
-        await chrome.runtime.sendMessage({ type: 'CANCEL_HLS_DOWNLOAD', jobId: job.id });
-        setStatus('Stream download cancelled.');
-      });
-      topRow.appendChild(cancelBtn);
+    const existingAtIndex = elements.jobsList.children[i];
+    if (existingAtIndex !== entry.li) {
+      elements.jobsList.insertBefore(entry.li, existingAtIndex || null);
     }
-
-    li.appendChild(topRow);
-
-    if (isActive) {
-      const progress = document.createElement('progress');
-      progress.max = 100;
-      if (job.status === 'remuxing') {
-        progress.removeAttribute('value');
-      } else {
-        progress.value = job.progress || 0;
-      }
-      li.appendChild(progress);
-    }
-
-    const meta = document.createElement('div');
-    meta.className = job.status === 'error' ? 'job-error' : 'job-meta';
-
-    if (job.status === 'preparing') {
-      meta.textContent = job.note || 'Reading stream playlist…';
-    } else if (job.status === 'downloading') {
-      const sizeStr = formatBytes(job.bytesDownloaded);
-      meta.textContent = `Downloading ${job.completedSegments}/${job.totalSegments} parts (${job.progress || 0}%)${sizeStr ? ` · ${sizeStr}` : ''}`;
-    } else if (job.status === 'assembling') {
-      const sizeStr = formatBytes(job.bytesDownloaded);
-      meta.textContent =
-        job.note ||
-        `Combining segments into MP4…${sizeStr ? ` · ${sizeStr}` : ''}`;
-    } else if (job.status === 'remuxing') {
-      meta.textContent = job.note || 'Remuxing to faststart MP4…';
-    } else if (job.status === 'saving') {
-      meta.textContent = 'Saving to Downloads…';
-    } else if (job.status === 'completed') {
-      const sizeStr = formatBytes(job.bytesDownloaded);
-      const parts = [job.note || 'Saved to Downloads', sizeStr].filter(Boolean);
-      meta.textContent = parts.join(' · ');
-    } else if (job.status === 'cancelled') {
-      meta.textContent = 'Cancelled';
-    } else if (job.status === 'error') {
-      meta.textContent = job.error || 'Download failed.';
-    }
-
-    li.appendChild(meta);
-    elements.jobsList.appendChild(li);
   }
+
+  for (const [id, entry] of jobElements.entries()) {
+    if (!activeIds.has(id)) {
+      if (entry.rateExpiry != null) clearTimeout(entry.rateExpiry);
+      entry.li.remove();
+      jobElements.delete(id);
+    }
+  }
+
+  scheduleDirectJobPolling(list);
 }
 
 async function copyTextWithFeedback(text, button, labelText, statusText) {
@@ -309,6 +1163,57 @@ async function copyTextWithFeedback(text, button, labelText, statusText) {
   }
 }
 
+function renderDirectSubtitlesBox(container, item, title) {
+  container.replaceChildren();
+  const uiState = getVideoUiState(item);
+  const subOptions = getMatchingSubtitleOptions(item.subtitleTracks, '');
+  if (subOptions.length === 0) {
+    container.hidden = true;
+    return () => {};
+  }
+
+  container.hidden = false;
+  const subControls = createSubtitleControls(uiState, subOptions, `${title} `, { allowEmbed: false });
+  container.appendChild(subControls.element);
+
+  const downloadBtn = document.createElement('button');
+  downloadBtn.type = 'button';
+  downloadBtn.className = 'btn btn-primary btn-sm variant-btn';
+  downloadBtn.textContent = 'Download with options';
+  downloadBtn.setAttribute('aria-label', `Download ${title} with subtitle options`);
+  downloadBtn.addEventListener('click', async () => {
+    downloadBtn.disabled = true;
+    setStatus('Starting download…');
+    try {
+      const payload = {
+        type: 'START_DIRECT_DOWNLOAD',
+        url: item.url,
+        title,
+        ext: item.ext || 'mp4',
+        tabId: currentTab?.id
+      };
+      appendSubtitlePayload(payload, uiState, subControls.getOptions(), { allowEmbed: false });
+      const res = await startDownload(payload);
+      if (!res?.ok) {
+        setStatus(res?.error || 'Download failed.');
+      } else {
+        const feedback = formatStartFeedback(res, title);
+        downloadBtn.textContent = feedback.buttonText;
+        setStatus(feedback.statusText);
+        setTimeout(() => {
+          downloadBtn.textContent = 'Download with options';
+        }, 1800);
+      }
+    } catch (err) {
+      setStatus(err?.message || 'Download failed.');
+    } finally {
+      downloadBtn.disabled = false;
+    }
+  });
+  container.appendChild(downloadBtn);
+  return () => subControls.syncSettings();
+}
+
 function renderHlsVariantsBox(container, item, title, parsed) {
   container.replaceChildren();
   container.hidden = false;
@@ -321,64 +1226,207 @@ function renderHlsVariantsBox(container, item, title, parsed) {
     return;
   }
 
+  const uiState = getVideoUiState(item);
+
   if (parsed.type === 'master' && parsed.variants.length > 0) {
-    const list = document.createElement('ul');
-    list.className = 'variants-list';
+    const hasAudioChoices = Array.isArray(parsed.audioTracks) && parsed.audioTracks.some((t) => Boolean(t?.uri));
+    const hasSubtitleChoices = Array.isArray(parsed.subtitleTracks)
+      && parsed.subtitleTracks.some((t) => t && t.id != null && String(t.id));
+    const anySeparateAudio = parsed.variants.some((v) => v.hasSeparateAudio);
+    let subControlsRef = null;
+    let separateAudioNoteEl = null;
 
-    let anySeparateAudio = false;
-    for (const variant of parsed.variants) {
-      if (variant.hasSeparateAudio) anySeparateAudio = true;
-      const li = document.createElement('li');
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn btn-primary btn-sm variant-btn';
-      const est = formatBytes(
-        variant.estimatedSizeBytes || estimateHlsBytes(variant.bandwidth, parsed.totalDuration)
-      );
-      btn.textContent = `Download ${variant.qualityLabel}${est ? ` (~${est})` : ''}`;
-      btn.setAttribute(
-        'aria-label',
-        `Download ${title} in ${variant.qualityLabel}${est ? `, estimated ${est}` : ''}`
-      );
-      if (est) {
-        btn.title = 'Estimated size from stream bitrate and duration';
-      }
-      btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        setStatus(`Starting ${variant.qualityLabel} stream download…`);
-        const res = await chrome.runtime.sendMessage({
-          type: 'START_HLS_DOWNLOAD',
-          url: variant.url,
-          audioUrl: variant.audioUri || null,
-          title,
-          qualityLabel: variant.qualityLabel,
-          tabId: currentTab?.id
-        });
-        btn.disabled = false;
-        if (!res?.ok) {
-          setStatus(res?.error || 'Failed to start stream download.');
-        } else {
-          setStatus(`Downloading ${variant.qualityLabel} stream…`);
-        }
-      });
-      li.appendChild(btn);
-      list.appendChild(li);
-    }
-
-    container.appendChild(list);
-    if (anySeparateAudio) {
-      const note = document.createElement('p');
+    const syncSeparateAudioNote = () => {
+      if (!separateAudioNoteEl) return;
       if (latestCompanion.connected) {
-        note.className = 'variant-note is-info';
-        note.textContent = 'Separate audio and video tracks will be muxed automatically into MP4.';
+        separateAudioNoteEl.className = 'variant-note is-info';
+        separateAudioNoteEl.textContent = `Separate audio and video tracks will be muxed automatically into ${getStreamFormatLabel()}.`;
       } else {
-        note.className = 'variant-note';
-        note.textContent =
+        separateAudioNoteEl.className = 'variant-note';
+        separateAudioNoteEl.textContent =
           'This stream keeps audio on a separate track; install FFmpeg Companion to mux audio & video automatically into MP4.';
       }
-      container.appendChild(note);
+    };
+
+    if (!hasAudioChoices && !hasSubtitleChoices) {
+      const list = document.createElement('ul');
+      list.className = 'variants-list';
+
+      for (const variant of parsed.variants) {
+        const li = document.createElement('li');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-primary btn-sm variant-btn';
+        const est = formatBytes(
+          variant.estimatedSizeBytes || estimateHlsBytes(variant.bandwidth, parsed.totalDuration)
+        );
+        btn.textContent = `Download ${variant.qualityLabel}${est ? ` (~${est})` : ''}`;
+        btn.setAttribute(
+          'aria-label',
+          `Download ${title} in ${variant.qualityLabel}${est ? `, estimated ${est}` : ''}`
+        );
+        if (est) {
+          btn.title = 'Estimated size from stream bitrate and duration';
+        }
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          setStatus(`Starting ${variant.qualityLabel} stream download…`);
+          try {
+            const res = await startDownload({
+              type: 'START_HLS_DOWNLOAD',
+              url: item.url,
+              variantUrl: variant.url,
+              title,
+              qualityLabel: variant.qualityLabel,
+              tabId: currentTab?.id
+            });
+            if (!res?.ok) {
+              setStatus(res?.error || 'Failed to start stream download.');
+            } else {
+              const feedback = formatStartFeedback(res, `${variant.qualityLabel} stream`);
+              setStatus(feedback.statusText);
+            }
+          } catch (err) {
+            setStatus(err?.message || 'Failed to start stream download.');
+          } finally {
+            btn.disabled = false;
+          }
+        });
+        li.appendChild(btn);
+        list.appendChild(li);
+      }
+
+      container.appendChild(list);
+    } else {
+      const controls = document.createElement('div');
+      controls.className = 'variant-controls';
+
+      const qualitySelect = document.createElement('select');
+      qualitySelect.className = 'field-control variant-select';
+      qualitySelect.setAttribute('aria-label', `${title} Quality`);
+      const variantItems = parsed.variants.map((v) => ({
+        value: v.url,
+        label: formatVariantOptionLabel(v, parsed.totalDuration)
+      }));
+      uiState.selectedVariantUrl = populateSelectOptions(
+        qualitySelect,
+        null,
+        variantItems,
+        uiState.selectedVariantUrl
+      );
+      controls.appendChild(createControlRow('Quality', qualitySelect));
+
+      const audioSelect = document.createElement('select');
+      audioSelect.className = 'field-control variant-select';
+      audioSelect.setAttribute('aria-label', `${title} Audio track`);
+      const audioRow = createControlRow('Audio', audioSelect);
+      controls.appendChild(audioRow);
+
+      let currentAudioOptions = [];
+      const getSelectedVariant = () =>
+        parsed.variants.find((v) => v.url === uiState.selectedVariantUrl) || parsed.variants[0];
+
+      const subControls = createSubtitleControls(
+        uiState,
+        getMatchingSubtitleOptions(parsed.subtitleTracks, getSelectedVariant().subtitleGroupId || ''),
+        `${title} `
+      );
+      subControlsRef = subControls;
+      controls.appendChild(subControls.element);
+
+      const downloadBtn = document.createElement('button');
+      downloadBtn.type = 'button';
+      downloadBtn.className = 'btn btn-primary btn-sm variant-btn';
+
+      const syncForVariant = () => {
+        const chosen = getSelectedVariant();
+        currentAudioOptions = getMatchingHlsAudioOptions(parsed, chosen);
+        const audioItems = currentAudioOptions.map((opt, idx) => ({
+          value: opt.value,
+          label: formatHlsAudioLabel(opt.track, idx)
+        }));
+        uiState.selectedAudioTrackId = populateSelectOptions(
+          audioSelect,
+          'Default audio',
+          audioItems,
+          uiState.selectedAudioTrackId
+        );
+        audioRow.hidden = currentAudioOptions.length === 0;
+
+        const subOpts = getMatchingSubtitleOptions(parsed.subtitleTracks, chosen.subtitleGroupId || '');
+        subControls.setOptions(subOpts);
+
+        const label = chosen.qualityLabel || (chosen.height ? `${chosen.height}p` : 'Stream');
+        downloadBtn.textContent = `Download ${label}`;
+        downloadBtn.setAttribute('aria-label', `Download ${title} in ${label}`);
+      };
+
+      qualitySelect.addEventListener('change', () => {
+        uiState.selectedVariantUrl = qualitySelect.value;
+        syncForVariant();
+      });
+
+      audioSelect.addEventListener('change', () => {
+        uiState.selectedAudioTrackId = audioSelect.value;
+      });
+
+      downloadBtn.addEventListener('click', async () => {
+        const chosen = getSelectedVariant();
+        const label = chosen.qualityLabel || (chosen.height ? `${chosen.height}p` : 'Stream');
+        downloadBtn.disabled = true;
+        setStatus(`Starting ${label} stream download…`);
+        try {
+          const payload = {
+            type: 'START_HLS_DOWNLOAD',
+            url: item.url,
+            variantUrl: chosen.url,
+            title,
+            qualityLabel: label,
+            tabId: currentTab?.id
+          };
+          if (
+            uiState.selectedAudioTrackId &&
+            currentAudioOptions.some((opt) => opt.value === uiState.selectedAudioTrackId)
+          ) {
+            payload.audioTrackId = uiState.selectedAudioTrackId;
+          }
+          appendSubtitlePayload(payload, uiState, subControls.getOptions());
+
+          const res = await startDownload(payload);
+          if (!res?.ok) {
+            setStatus(res?.error || 'Failed to start stream download.');
+          } else {
+            const feedback = formatStartFeedback(res, `${label} stream`);
+            setStatus(feedback.statusText);
+          }
+        } catch (err) {
+          setStatus(err?.message || 'Failed to start stream download.');
+        } finally {
+          downloadBtn.disabled = false;
+        }
+      });
+
+      syncForVariant();
+      controls.appendChild(downloadBtn);
+      container.appendChild(controls);
     }
-    return;
+
+    if (anySeparateAudio) {
+      separateAudioNoteEl = document.createElement('p');
+      syncSeparateAudioNote();
+      container.appendChild(separateAudioNoteEl);
+    }
+    return () => {
+      subControlsRef?.syncSettings();
+      syncSeparateAudioNote();
+    };
+  }
+
+  const singleSubOptions = getMatchingSubtitleOptions(parsed.subtitleTracks, '');
+  let subControls = null;
+  if (singleSubOptions.length > 0) {
+    subControls = createSubtitleControls(uiState, singleSubOptions, `${title} `);
+    container.appendChild(subControls.element);
   }
 
   const singleBtn = document.createElement('button');
@@ -393,19 +1441,34 @@ function renderHlsVariantsBox(container, item, title, parsed) {
   singleBtn.textContent = `Download Stream${singleDetails.length > 0 ? ` (${singleDetails.join(' · ')})` : ''}`;
   singleBtn.addEventListener('click', async () => {
     singleBtn.disabled = true;
-    const res = await chrome.runtime.sendMessage({
-      type: 'START_HLS_DOWNLOAD',
-      url: item.url,
-      audioUrl: item.audioUrl || null,
-      title,
-      tabId: currentTab?.id
-    });
-    singleBtn.disabled = false;
-    if (!res?.ok) {
-      setStatus(res?.error || 'Failed to start stream download.');
+    try {
+      const payload = {
+        type: 'START_HLS_DOWNLOAD',
+        url: item.url,
+        audioUrl: item.audioUrl || null,
+        title,
+        tabId: currentTab?.id
+      };
+      if (subControls) {
+        appendSubtitlePayload(payload, uiState, subControls.getOptions());
+      }
+      const res = await startDownload(payload);
+      if (!res?.ok) {
+        setStatus(res?.error || 'Failed to start stream download.');
+      } else {
+        const feedback = formatStartFeedback(res, title);
+        setStatus(feedback.statusText);
+      }
+    } catch (err) {
+      setStatus(err?.message || 'Failed to start stream download.');
+    } finally {
+      singleBtn.disabled = false;
     }
   });
   container.appendChild(singleBtn);
+  return () => {
+    subControls?.syncSettings();
+  };
 }
 
 function renderDashVariantsBox(container, item, title, parsed) {
@@ -430,66 +1493,538 @@ function renderDashVariantsBox(container, item, title, parsed) {
     return;
   }
 
-  const defaultAudioId = parsed.audioTracks?.[0]?.id;
-  const list = document.createElement('ul');
-  list.className = 'variants-list';
+  const uiState = getVideoUiState(item);
+  const audioTracks = Array.isArray(parsed.audioTracks) ? parsed.audioTracks : [];
+  const subOptions = getMatchingSubtitleOptions(parsed.subtitleTracks, '');
+  const hasAudioChoices = audioTracks.length > 0;
+  const hasSubtitleChoices = subOptions.length > 0;
+  let subControlsRef = null;
+  let separateAudioNoteEl = null;
 
-  for (const track of videoTracks) {
-    const li = document.createElement('li');
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'btn btn-primary btn-sm variant-btn';
-    const est = formatBytes(
-      track.estimatedSizeBytes || estimateHlsBytes(track.bandwidth, parsed.totalDuration)
-    );
-    const label = track.qualityLabel || (track.height ? `${track.height}p` : 'Video');
-    btn.textContent = `Download ${label}${est ? ` (~${est})` : ''}`;
-    btn.addEventListener('click', async () => {
-      btn.disabled = true;
-      setStatus(`Starting ${label} DASH download…`);
-      const res = await chrome.runtime.sendMessage({
-        type: 'START_DASH_DOWNLOAD',
-        url: item.url,
-        videoTrackId: track.id,
-        audioTrackId: defaultAudioId,
-        title,
-        qualityLabel: label,
-        tabId: currentTab?.id
-      });
-      btn.disabled = false;
-      if (!res?.ok) {
-        setStatus(res?.error || 'Failed to start DASH download.');
-      } else {
-        setStatus(`Downloading ${label} DASH stream…`);
-      }
-    });
-    li.appendChild(btn);
-    list.appendChild(li);
-  }
-
-  container.appendChild(list);
-
-  if (parsed.audioTracks?.length > 0) {
-    const note = document.createElement('p');
+  const syncSeparateAudioNote = () => {
+    if (!separateAudioNoteEl) return;
     if (latestCompanion.connected) {
-      note.className = 'variant-note is-info';
-      note.textContent = 'Video and audio tracks will be muxed automatically into MP4.';
+      separateAudioNoteEl.className = 'variant-note is-info';
+      separateAudioNoteEl.textContent = `Video and audio tracks will be muxed automatically into ${getStreamFormatLabel()}.`;
     } else {
-      note.className = 'variant-note';
-      note.textContent =
+      separateAudioNoteEl.className = 'variant-note';
+      separateAudioNoteEl.textContent =
         'DASH stream has separate audio; install FFmpeg Companion to mux audio & video into MP4.';
     }
-    container.appendChild(note);
+  };
+
+  if (!hasAudioChoices && !hasSubtitleChoices) {
+    const list = document.createElement('ul');
+    list.className = 'variants-list';
+
+    for (const track of videoTracks) {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-primary btn-sm variant-btn';
+      const est = formatBytes(
+        track.estimatedSizeBytes || estimateHlsBytes(track.bandwidth, parsed.totalDuration)
+      );
+      const label = track.qualityLabel || (track.height ? `${track.height}p` : 'Video');
+      btn.textContent = `Download ${label}${est ? ` (~${est})` : ''}`;
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        setStatus(`Starting ${label} DASH download…`);
+        try {
+          const res = await startDownload({
+            type: 'START_DASH_DOWNLOAD',
+            url: item.url,
+            videoTrackId: String(track.id),
+            title,
+            qualityLabel: label,
+            tabId: currentTab?.id
+          });
+          if (!res?.ok) {
+            setStatus(res?.error || 'Failed to start DASH download.');
+          } else {
+            const feedback = formatStartFeedback(res, `${label} DASH stream`);
+            setStatus(feedback.statusText);
+          }
+        } catch (err) {
+          setStatus(err?.message || 'Failed to start DASH download.');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      li.appendChild(btn);
+      list.appendChild(li);
+    }
+
+    container.appendChild(list);
+  } else {
+    const controls = document.createElement('div');
+    controls.className = 'variant-controls';
+
+    const qualitySelect = document.createElement('select');
+    qualitySelect.className = 'field-control variant-select';
+    qualitySelect.setAttribute('aria-label', `${title} Quality`);
+    const videoItems = videoTracks.map((t) => ({
+      value: String(t.id),
+      label: formatVariantOptionLabel(t, parsed.totalDuration)
+    }));
+    uiState.selectedVideoTrackId = populateSelectOptions(
+      qualitySelect,
+      null,
+      videoItems,
+      uiState.selectedVideoTrackId
+    );
+    controls.appendChild(createControlRow('Quality', qualitySelect));
+
+    const audioOptions = audioTracks.map((t, idx) => ({
+      value: String(t.id),
+      label: formatDashAudioLabel(t, idx)
+    }));
+    if (audioOptions.length > 0) {
+      const audioSelect = document.createElement('select');
+      audioSelect.className = 'field-control variant-select';
+      audioSelect.setAttribute('aria-label', `${title} Audio track`);
+      uiState.selectedAudioTrackId = populateSelectOptions(
+        audioSelect,
+        'Default audio',
+        audioOptions,
+        uiState.selectedAudioTrackId
+      );
+      audioSelect.addEventListener('change', () => {
+        uiState.selectedAudioTrackId = audioSelect.value;
+      });
+      controls.appendChild(createControlRow('Audio', audioSelect));
+    }
+
+    let subControls = null;
+    if (hasSubtitleChoices) {
+      subControls = createSubtitleControls(uiState, subOptions, `${title} `);
+      subControlsRef = subControls;
+      controls.appendChild(subControls.element);
+    }
+
+    const downloadBtn = document.createElement('button');
+    downloadBtn.type = 'button';
+    downloadBtn.className = 'btn btn-primary btn-sm variant-btn';
+
+    const getSelectedVideo = () =>
+      videoTracks.find((t) => String(t.id) === uiState.selectedVideoTrackId) || videoTracks[0];
+
+    const syncDownloadLabel = () => {
+      const chosen = getSelectedVideo();
+      const label = chosen.qualityLabel || (chosen.height ? `${chosen.height}p` : 'Video');
+      downloadBtn.textContent = `Download ${label}`;
+      downloadBtn.setAttribute('aria-label', `Download ${title} in ${label}`);
+    };
+
+    qualitySelect.addEventListener('change', () => {
+      uiState.selectedVideoTrackId = qualitySelect.value;
+      syncDownloadLabel();
+    });
+
+    downloadBtn.addEventListener('click', async () => {
+      const chosen = getSelectedVideo();
+      const label = chosen.qualityLabel || (chosen.height ? `${chosen.height}p` : 'Video');
+      downloadBtn.disabled = true;
+      setStatus(`Starting ${label} DASH download…`);
+      try {
+        const payload = {
+          type: 'START_DASH_DOWNLOAD',
+          url: item.url,
+          videoTrackId: String(chosen.id),
+          title,
+          qualityLabel: label,
+          tabId: currentTab?.id
+        };
+        if (
+          uiState.selectedAudioTrackId &&
+          audioOptions.some((opt) => opt.value === uiState.selectedAudioTrackId)
+        ) {
+          payload.audioTrackId = uiState.selectedAudioTrackId;
+        }
+        if (subControls) {
+          appendSubtitlePayload(payload, uiState, subControls.getOptions());
+        }
+
+        const res = await startDownload(payload);
+        if (!res?.ok) {
+          setStatus(res?.error || 'Failed to start DASH download.');
+        } else {
+          const feedback = formatStartFeedback(res, `${label} DASH stream`);
+          setStatus(feedback.statusText);
+        }
+      } catch (err) {
+        setStatus(err?.message || 'Failed to start DASH download.');
+      } finally {
+        downloadBtn.disabled = false;
+      }
+    });
+
+    syncDownloadLabel();
+    controls.appendChild(downloadBtn);
+    container.appendChild(controls);
+  }
+
+  if (audioTracks.length > 0) {
+    separateAudioNoteEl = document.createElement('p');
+    syncSeparateAudioNote();
+    container.appendChild(separateAudioNoteEl);
+  }
+  return () => {
+    subControlsRef?.syncSettings();
+    syncSeparateAudioNote();
+  };
+}
+
+function getExportSnapshotSig(settings = latestSettings, companion = latestCompanion) {
+  return JSON.stringify({
+    outputFormat: settings?.outputFormat || 'mp4',
+    maxHeight: settings?.maxHeight || 0,
+    audioLanguage: settings?.audioLanguage || '',
+    subtitleMode: settings?.subtitleMode || 'off',
+    subtitleLanguage: settings?.subtitleLanguage || '',
+    subfolder: settings?.subfolder || '',
+    filenameTemplate: settings?.filenameTemplate || '',
+    organizeBy: settings?.organizeBy || 'none',
+    connected: Boolean(companion?.connected),
+    supportsAudioExport: Boolean(companion?.supportsAudioExport),
+    supportsTrim: Boolean(companion?.supportsTrim)
+  });
+}
+
+function isFocusInsideContainer(container) {
+  if (!container || typeof document === 'undefined') return false;
+  let node = document.activeElement;
+  while (node) {
+    if (node === container) return true;
+    node = node.parentNode || null;
+  }
+  return false;
+}
+
+function syncBatchToolbar() {
+  if (!elements.batchBar) return;
+  const distinctEligibleKeys = new Set(renderedBatchEntries.map((entry) => entry.batchKey));
+  for (const key of Array.from(selectedBatchKeys)) {
+    if (!distinctEligibleKeys.has(key)) {
+      selectedBatchKeys.delete(key);
+    }
+  }
+  const selectedCount = selectedBatchKeys.size;
+  const showBatchBar = distinctEligibleKeys.size >= 2 || selectedCount > 0;
+  elements.batchBar.hidden = !showBatchBar;
+  if (elements.batchDownloadBtn) {
+    elements.batchDownloadBtn.disabled = selectedCount === 0;
+    elements.batchDownloadBtn.textContent = selectedCount > 0
+      ? `Download selected (${selectedCount})`
+      : 'Download selected';
+  }
+  if (elements.selectAllBtn) {
+    elements.selectAllBtn.disabled = distinctEligibleKeys.size === 0 || selectedCount >= distinctEligibleKeys.size;
+  }
+  if (elements.clearSelectionBtn) {
+    elements.clearSelectionBtn.disabled = selectedCount === 0;
   }
 }
 
-function renderVideos(tabState) {
-  elements.videosList.replaceChildren();
-  const sorted = sortMediaItems(tabState?.items || []);
-  const tabMeta = tabState?.meta || {};
+function syncCardCheckboxes() {
+  for (const entry of videoCardEntries.values()) {
+    if (entry.checkbox) {
+      entry.checkbox.checked = Boolean(entry.batchKey && selectedBatchKeys.has(entry.batchKey));
+    }
+  }
+}
 
-  const downloadableCount = sorted.length;
-  if (downloadableCount === 0) {
+async function toggleHiddenDomain(hostname) {
+  const normalized = getHostnameFromUrl(`https://${hostname}/`);
+  if (!normalized) return;
+  const currentList = Array.isArray(latestSettings.hiddenDomains) ? latestSettings.hiddenDomains : [];
+  const exists = currentList.includes(normalized);
+  const nextDomains = exists
+    ? currentList.filter((d) => d !== normalized)
+    : [...currentList, normalized];
+
+  const nextSettings = {
+    ...latestSettings,
+    hiddenDomains: nextDomains
+  };
+
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'SAVE_SETTINGS',
+      settings: nextSettings
+    });
+    if (!res?.ok) {
+      setStatus(res?.error || 'Could not update hidden domains.');
+      return;
+    }
+    renderSettings(res.settings || nextSettings, { preserveFocused: false });
+    if (latestTabState) {
+      renderVideos(latestTabState);
+    }
+    setStatus(exists ? `Showing videos from ${normalized}.` : `Hidden videos from ${normalized}.`);
+  } catch (err) {
+    setStatus(err?.message || 'Could not update hidden domains.');
+  }
+}
+
+function renderHistory(history) {
+  latestHistory = normalizeHistoryEntries(history);
+  if (elements.historyCount) {
+    elements.historyCount.textContent = String(latestHistory.length);
+    elements.historyCount.hidden = latestHistory.length === 0;
+  }
+  if (elements.historyNote) {
+    elements.historyNote.textContent = latestSettings.historyEnabled
+      ? 'Stored locally (up to 200 items). Turning off clears saved history.'
+      : 'History is off in settings. Turning off clears saved history.';
+  }
+  if (elements.clearHistoryBtn) {
+    elements.clearHistoryBtn.hidden = latestHistory.length === 0;
+  }
+  if (!elements.historyList || !elements.historyEmpty) return;
+
+  elements.historyList.replaceChildren();
+  if (latestHistory.length === 0) {
+    elements.historyEmpty.hidden = false;
+    elements.historyEmpty.textContent = latestSettings.historyEnabled
+      ? 'No completed downloads recorded yet.'
+      : 'No download history recorded yet.';
+    return;
+  }
+
+  elements.historyEmpty.hidden = true;
+  for (const entry of latestHistory) {
+    const li = document.createElement('li');
+    li.className = 'history-item';
+    li.dataset.historyId = entry.id;
+
+    const top = document.createElement('div');
+    top.className = 'history-item-top';
+
+    const name = document.createElement('span');
+    name.className = 'history-name';
+    name.textContent = entry.filename.split(/[\\/]/).pop() || entry.filename;
+    name.title = entry.filename;
+    top.appendChild(name);
+
+    if (entry.kind) {
+      top.appendChild(createBadge(entry.kind.toUpperCase(), 'job-kind-badge'));
+    }
+    li.appendChild(top);
+
+    const metaParts = [
+      formatBytes(entry.bytes),
+      formatHistoryDate(entry.completedAt)
+    ].filter(Boolean);
+    if (metaParts.length > 0) {
+      const meta = document.createElement('div');
+      meta.className = 'history-meta';
+      meta.textContent = metaParts.join(' · ');
+      li.appendChild(meta);
+    }
+
+    elements.historyList.appendChild(li);
+  }
+}
+
+function getVideoControlsSignature(item, displayTitle) {
+  const subtitleSig = Array.isArray(item?.subtitleTracks)
+    ? item.subtitleTracks
+      .map((t) => `${t?.id ?? ''}|${t?.lang ?? ''}|${t?.label ?? ''}|${t?.groupId ?? ''}`)
+      .join(',')
+    : '';
+  return [
+    item?.kind || '',
+    item?.url || '',
+    item?.audioUrl || '',
+    item?.streamId || '',
+    item?.frameId ?? '',
+    item?.ext || '',
+    item?.formatLabel || '',
+    item?.drmProtected === true ? '1' : '0',
+    latestCompanion.connected ? '1' : '0',
+    displayTitle || '',
+    subtitleSig
+  ].join('\0');
+}
+
+function getVideoMetaSignature(item, tabMeta, controlsSig, filterReasons = []) {
+  return [
+    controlsSig,
+    filterReasons.join(','),
+    item?.isPlaying ? '1' : '0',
+    item?.width || 0,
+    item?.height || 0,
+    tabMeta?.activeMeta?.width || 0,
+    tabMeta?.activeMeta?.height || 0,
+    item?.sizeBytes || 0,
+    item?.estimatedSizeBytes || 0,
+    item?.isLive ? '1' : '0',
+    item?.duration || 0,
+    tabMeta?.activeMeta?.duration || 0,
+    item?.hasSeparateAudio ? '1' : '0',
+    item?.hasVideo ? '1' : '0',
+    item?.hasAudio ? '1' : '0',
+    item?.poster || '',
+    item?.frameThumbnail || '',
+    tabMeta?.activeMeta?.poster || '',
+    tabMeta?.activeMeta?.frameThumbnail || '',
+    tabMeta?.pageThumbnail || ''
+  ].join('\0');
+}
+
+function buildVideoTopElement(item, tabMeta, displayTitle, isDrmProtected, { filterReasons = [], checkbox = null } = {}) {
+  const top = document.createElement('div');
+  top.className = 'media-top';
+  if (checkbox) {
+    const selectWrap = document.createElement('div');
+    selectWrap.className = 'media-select-wrap';
+    selectWrap.appendChild(checkbox);
+    top.appendChild(selectWrap);
+  }
+  top.appendChild(createMediaThumbnail(item, tabMeta));
+
+  const info = document.createElement('div');
+  info.className = 'media-info';
+
+  const titleEl = document.createElement('p');
+  titleEl.className = 'media-title';
+  titleEl.textContent = displayTitle;
+  info.appendChild(titleEl);
+
+  const metaRow = document.createElement('div');
+  metaRow.className = 'media-meta';
+  metaRow.appendChild(createBadge(item.formatLabel || 'VIDEO'));
+
+  if (item.isPlaying) {
+    metaRow.appendChild(createBadge('Playing', 'badge-playing'));
+  }
+
+  if (isDrmProtected) {
+    metaRow.appendChild(createBadge('DRM Protected', 'badge-danger'));
+  }
+
+  if (filterReasons.length > 0) {
+    const labels = filterReasons.map(formatFilterReasonLabel).join(', ');
+    metaRow.appendChild(createBadge(`Filtered: ${labels}`, 'badge-filtered'));
+  }
+
+  if (item.kind === 'hls' && item.hasSeparateAudio && !latestCompanion.connected) {
+    const b = createBadge('Companion needed for audio', 'badge-warn');
+    b.title = 'This stream has a separate audio track. Install or reconnect FFmpeg Companion to include audio.';
+    metaRow.appendChild(b);
+  }
+
+  if (item.kind === 'mse' && item.hasVideo && !item.hasAudio) {
+    const b = createBadge('No audio buffered', 'badge-warn');
+    b.title = 'No audio track has been buffered yet (video may be muted). Unmute the video or download the HLS stream instead.';
+    metaRow.appendChild(b);
+  }
+
+  const allowActiveDims = item.kind !== 'hls' || item.isMasterPlaylist !== false;
+  const activeWidth = item.width || (allowActiveDims ? tabMeta.activeMeta?.width : 0) || 0;
+  const activeHeight = item.height || (allowActiveDims ? tabMeta.activeMeta?.height : 0) || 0;
+  if (activeHeight > 0) {
+    metaRow.appendChild(createBadge(`${activeHeight}p`));
+  } else if (activeWidth > 0) {
+    metaRow.appendChild(createBadge(`${activeWidth}px`));
+  }
+
+  const exactSize = formatBytes(item.sizeBytes);
+  const estSize = !exactSize ? formatBytes(item.estimatedSizeBytes) : '';
+  if (exactSize) {
+    metaRow.appendChild(createBadge(exactSize, 'badge-size'));
+  } else if (estSize) {
+    const b = createBadge(`~${estSize}`, 'badge-size');
+    b.title = 'Estimated size';
+    metaRow.appendChild(b);
+  } else if (item.isLive) {
+    metaRow.appendChild(createBadge('Live stream', 'badge-muted'));
+  } else {
+    metaRow.appendChild(createBadge('Size unknown', 'badge-muted'));
+  }
+
+  const durationVal = item.duration || tabMeta.activeMeta?.duration;
+  const durStr = formatDuration(durationVal);
+  if (durStr) {
+    metaRow.appendChild(createBadge(durStr));
+  }
+
+  const host = getHostname(item.url);
+  if (host) {
+    const hostEl = document.createElement('span');
+    hostEl.className = 'media-host';
+    hostEl.textContent = host;
+    metaRow.appendChild(hostEl);
+  }
+
+  info.appendChild(metaRow);
+  top.appendChild(info);
+  return top;
+}
+
+function renderVideos(tabState) {
+  latestTabState = tabState || { items: [], meta: {} };
+  const sorted = sortMediaItems(latestTabState.items || []);
+  const tabMeta = latestTabState.meta || {};
+  const { visible, hidden, reasonCounts } = partitionMediaItems(sorted, latestSettings, tabMeta);
+  const reasonsByItem = new Map();
+  for (const entry of visible) reasonsByItem.set(entry.item, entry.reasons);
+  for (const entry of hidden) reasonsByItem.set(entry.item, entry.reasons);
+
+  const renderedEntries = showHidden
+    ? sorted.map((item) => ({ item, reasons: reasonsByItem.get(item) || [] }))
+    : visible;
+
+  if (elements.filterBar) {
+    const hasHidden = hidden.length > 0;
+    elements.filterBar.hidden = !hasHidden;
+    if (hasHidden) {
+      if (elements.filterSummary) {
+        elements.filterSummary.textContent = formatHiddenSummary(reasonCounts, hidden.length);
+      }
+      if (elements.toggleHiddenBtn) {
+        elements.toggleHiddenBtn.textContent = showHidden ? 'Hide filtered' : 'Show hidden';
+        elements.toggleHiddenBtn.setAttribute('aria-pressed', showHidden ? 'true' : 'false');
+      }
+    } else if (showHidden) {
+      showHidden = false;
+    }
+  }
+
+  const resolveDisplayTitle = (item) => {
+    const pageUrl = currentTab?.url || '';
+    const candidates = [
+      item.title,
+      tabMeta.activeMeta?.title,
+      tabMeta.pageTitle,
+      currentTab?.title,
+      getNameFromUrl(item.url)
+    ];
+    for (const candidate of candidates) {
+      const cleaned = cleanVideoTitle(candidate, { pageUrl });
+      if (cleaned && !isGenericTitle(cleaned)) {
+        return cleaned;
+      }
+    }
+    return 'Video';
+  };
+
+  renderedBatchEntries = [];
+  for (const { item } of renderedEntries) {
+    if (isBatchEligible(item)) {
+      renderedBatchEntries.push({
+        item,
+        batchKey: getBatchDedupeKey(item),
+        title: resolveDisplayTitle(item)
+      });
+    }
+  }
+  syncBatchToolbar();
+
+  if (sorted.length === 0) {
+    elements.videosList.replaceChildren();
+    videoCardEntries.clear();
     elements.videoCount.textContent = 'No videos found yet';
     elements.emptyState.hidden = false;
 
@@ -510,110 +2045,102 @@ function renderVideos(tabState) {
     return;
   }
 
+  if (hidden.length > 0 && !showHidden) {
+    elements.videoCount.textContent = `${visible.length} shown · ${hidden.length} hidden`;
+  } else {
+    elements.videoCount.textContent =
+      sorted.length === 1 ? '1 video detected' : `${sorted.length} videos detected`;
+  }
+
+  if (renderedEntries.length === 0) {
+    elements.videosList.replaceChildren();
+    videoCardEntries.clear();
+    elements.emptyState.hidden = false;
+    elements.emptyTitle.textContent = 'All detected videos are hidden';
+    elements.emptyDesc.textContent =
+      'Click Show hidden above or adjust your filters in Download settings.';
+    return;
+  }
+
   elements.emptyState.hidden = true;
-  elements.videoCount.textContent =
-    downloadableCount === 1 ? '1 video detected' : `${downloadableCount} videos detected`;
 
-  const resolveDisplayTitle = (item) => {
-    const pageUrl = currentTab?.url || '';
-    const candidates = [
-      item.title,
-      tabMeta.activeMeta?.title,
-      tabMeta.pageTitle,
-      currentTab?.title,
-      getNameFromUrl(item.url)
-    ];
-    for (const candidate of candidates) {
-      const cleaned = cleanVideoTitle(candidate, { pageUrl });
-      if (cleaned && !isGenericTitle(cleaned)) {
-        return cleaned;
-      }
-    }
-    return 'Video';
-  };
+  const activeKeys = new Set();
 
-  for (const item of sorted) {
-    const li = document.createElement('li');
-    li.className = 'media-card';
+  for (let i = 0; i < renderedEntries.length; i += 1) {
+    const { item, reasons } = renderedEntries[i];
+    const itemKey = getVideoItemKey(item);
+    activeKeys.add(itemKey);
 
     const displayTitle = resolveDisplayTitle(item);
     const isDrmProtected = item.drmProtected === true;
+    const isEligible = isBatchEligible(item);
+    const batchKey = isEligible ? getBatchDedupeKey(item) : '';
+    const controlsSig = getVideoControlsSignature(item, displayTitle);
+    const metaSig = getVideoMetaSignature(item, tabMeta, controlsSig, reasons);
 
-    const top = document.createElement('div');
-    top.className = 'media-top';
-    top.appendChild(createMediaThumbnail(item, tabMeta));
-
-    const info = document.createElement('div');
-    info.className = 'media-info';
-
-    const titleEl = document.createElement('p');
-    titleEl.className = 'media-title';
-    titleEl.textContent = displayTitle;
-    info.appendChild(titleEl);
-
-    const metaRow = document.createElement('div');
-    metaRow.className = 'media-meta';
-    metaRow.appendChild(createBadge(item.formatLabel || 'VIDEO'));
-
-    if (item.isPlaying) {
-      metaRow.appendChild(createBadge('Playing', 'badge-playing'));
+    let entry = videoCardEntries.get(itemKey);
+    if (entry && entry.controlsSig === controlsSig) {
+      entry.item = item;
+      entry.displayTitle = displayTitle;
+      entry.batchKey = batchKey;
+      if (reasons.length > 0) {
+        entry.li.classList.add('is-filtered');
+      } else {
+        entry.li.classList.remove('is-filtered');
+      }
+      if (entry.checkbox) {
+        entry.checkbox.checked = Boolean(batchKey && selectedBatchKeys.has(batchKey));
+      }
+      if (entry.metaSig !== metaSig) {
+        const nextTop = buildVideoTopElement(item, tabMeta, displayTitle, isDrmProtected, {
+          filterReasons: reasons,
+          checkbox: entry.checkbox
+        });
+        entry.li.insertBefore(nextTop, entry.top);
+        entry.top.remove();
+        entry.top = nextTop;
+        entry.metaSig = metaSig;
+      }
+      if (typeof entry.syncSettings === 'function') {
+        entry.syncSettings();
+      }
+      const existingAtIndex = elements.videosList.children[i];
+      if (existingAtIndex !== entry.li) {
+        elements.videosList.insertBefore(entry.li, existingAtIndex || null);
+      }
+      continue;
     }
 
-    if (isDrmProtected) {
-      metaRow.appendChild(createBadge('DRM Protected', 'badge-danger'));
+    if (entry) {
+      entry.li.remove();
     }
 
-    if (item.kind === 'hls' && item.hasSeparateAudio && !latestCompanion.connected) {
-      const b = createBadge('Companion needed for audio', 'badge-warn');
-      b.title = 'This stream has a separate audio track. Install or reconnect FFmpeg Companion to include audio.';
-      metaRow.appendChild(b);
+    const li = document.createElement('li');
+    li.className = reasons.length > 0 ? 'media-card is-filtered' : 'media-card';
+    li.dataset.itemKey = itemKey;
+
+    let checkbox = null;
+    if (isEligible) {
+      checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.className = 'media-select-checkbox';
+      checkbox.checked = selectedBatchKeys.has(batchKey);
+      checkbox.setAttribute('aria-label', `Select ${displayTitle} for batch download`);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) {
+          selectedBatchKeys.add(batchKey);
+        } else {
+          selectedBatchKeys.delete(batchKey);
+        }
+        syncCardCheckboxes();
+        syncBatchToolbar();
+      });
     }
 
-    if (item.kind === 'mse' && item.hasVideo && !item.hasAudio) {
-      const b = createBadge('No audio buffered', 'badge-warn');
-      b.title = 'No audio track has been buffered yet (video may be muted). Unmute the video or download the HLS stream instead.';
-      metaRow.appendChild(b);
-    }
-
-    const allowActiveDims = item.kind !== 'hls' || item.isMasterPlaylist !== false;
-    const activeWidth = item.width || (allowActiveDims ? tabMeta.activeMeta?.width : 0) || 0;
-    const activeHeight = item.height || (allowActiveDims ? tabMeta.activeMeta?.height : 0) || 0;
-    if (activeHeight > 0) {
-      metaRow.appendChild(createBadge(`${activeHeight}p`));
-    } else if (activeWidth > 0) {
-      metaRow.appendChild(createBadge(`${activeWidth}px`));
-    }
-
-    const exactSize = formatBytes(item.sizeBytes);
-    const estSize = !exactSize ? formatBytes(item.estimatedSizeBytes) : '';
-    if (exactSize) {
-      metaRow.appendChild(createBadge(exactSize, 'badge-size'));
-    } else if (estSize) {
-      const b = createBadge(`~${estSize}`, 'badge-size');
-      b.title = 'Estimated size';
-      metaRow.appendChild(b);
-    } else if (item.isLive) {
-      metaRow.appendChild(createBadge('Live stream', 'badge-muted'));
-    } else {
-      metaRow.appendChild(createBadge('Size unknown', 'badge-muted'));
-    }
-
-    const durationVal = item.duration || tabMeta.activeMeta?.duration;
-    const durStr = formatDuration(durationVal);
-    if (durStr) {
-      metaRow.appendChild(createBadge(durStr));
-    }
-
-    const host = getHostname(item.url);
-    if (host) {
-      const hostEl = document.createElement('span');
-      hostEl.className = 'media-host';
-      hostEl.textContent = host;
-      metaRow.appendChild(hostEl);
-    }
-
-    info.appendChild(metaRow);
-    top.appendChild(info);
+    const top = buildVideoTopElement(item, tabMeta, displayTitle, isDrmProtected, {
+      filterReasons: reasons,
+      checkbox
+    });
     li.appendChild(top);
 
     const actions = document.createElement('div');
@@ -622,6 +2149,66 @@ function renderVideos(tabState) {
     const variantsBox = document.createElement('div');
     variantsBox.className = 'variants-box';
     variantsBox.hidden = true;
+
+    const exportBox = document.createElement('div');
+    exportBox.className = 'export-box';
+    exportBox.hidden = true;
+
+    const exportPanelMount = document.createElement('div');
+    exportPanelMount.className = 'export-panel-mount';
+    exportBox.appendChild(exportPanelMount);
+
+    const uiState = getVideoUiState(item);
+    let syncCardSettings = null;
+    let exportSnapSig = '';
+    let exportDirty = false;
+    let domainToggleBtn = null;
+    const itemHost = getHostnameFromUrl(item.url);
+
+    exportPanelMount.addEventListener('input', () => {
+      exportDirty = true;
+    });
+    exportPanelMount.addEventListener('change', () => {
+      exportDirty = true;
+    });
+
+    const syncDomainToggle = () => {
+      if (!domainToggleBtn || !itemHost) return;
+      const hiddenNow = isDomainHidden(item.url, latestSettings.hiddenDomains);
+      domainToggleBtn.textContent = hiddenNow ? `Unhide ${itemHost}` : `Hide ${itemHost}`;
+      domainToggleBtn.setAttribute('aria-label', hiddenNow ? `Unhide videos from ${itemHost}` : `Hide videos from ${itemHost}`);
+    };
+
+    const mountExportPanel = () => {
+      const currentEntry = videoCardEntries.get(itemKey);
+      const currentItem = currentEntry?.item || item;
+      const currentTitle = currentEntry?.displayTitle || displayTitle;
+      exportPanelMount.replaceChildren();
+      exportDirty = false;
+      const panelEl = createExportPanel({
+        item: currentItem,
+        title: currentTitle,
+        tabId: currentTab?.id,
+        settings: { ...latestSettings },
+        companion: { ...latestCompanion },
+        startDownload,
+        setStatus
+      });
+      if (panelEl) {
+        exportPanelMount.appendChild(panelEl);
+      }
+      exportSnapSig = getExportSnapshotSig(latestSettings, latestCompanion);
+      syncDomainToggle();
+    };
+
+    const syncExportSettings = () => {
+      syncDomainToggle();
+      if (!uiState.exportOpen || exportBox.hidden) return;
+      const nextSig = getExportSnapshotSig(latestSettings, latestCompanion);
+      if (nextSig !== exportSnapSig && !exportDirty && !isFocusInsideContainer(exportBox)) {
+        mountExportPanel();
+      }
+    };
 
     if (item.kind === 'direct') {
       const dlBtn = document.createElement('button');
@@ -636,26 +2223,56 @@ function renderVideos(tabState) {
         dlBtn.addEventListener('click', async () => {
           dlBtn.disabled = true;
           setStatus('Starting download…');
-          const res = await chrome.runtime.sendMessage({
-            type: 'START_DIRECT_DOWNLOAD',
-            url: item.url,
-            title: displayTitle,
-            ext: item.ext || 'mp4',
-            tabId: currentTab?.id
-          });
-          dlBtn.disabled = false;
-          if (res?.ok) {
-            dlBtn.textContent = 'Saved!';
-            setStatus(`Downloading ${res.filename}`);
-            setTimeout(() => {
-              dlBtn.textContent = 'Download';
-            }, 1800);
-          } else {
-            setStatus(res?.error || 'Download failed.');
+          try {
+            const res = await startDownload({
+              type: 'START_DIRECT_DOWNLOAD',
+              url: item.url,
+              title: displayTitle,
+              ext: item.ext || 'mp4',
+              tabId: currentTab?.id
+            });
+            if (res?.ok) {
+              const feedback = formatStartFeedback(res, displayTitle);
+              dlBtn.textContent = feedback.buttonText;
+              setStatus(feedback.statusText);
+              setTimeout(() => {
+                dlBtn.textContent = 'Download';
+              }, 1800);
+            } else {
+              setStatus(res?.error || 'Download failed.');
+            }
+          } catch (err) {
+            setStatus(err?.message || 'Download failed.');
+          } finally {
+            dlBtn.disabled = false;
           }
         });
       }
       actions.appendChild(dlBtn);
+
+      const hasDirectSubtitles = getMatchingSubtitleOptions(item.subtitleTracks, '').length > 0;
+      if (hasDirectSubtitles) {
+        const subBtn = document.createElement('button');
+        subBtn.type = 'button';
+        subBtn.className = 'btn btn-secondary btn-sm';
+        subBtn.textContent = 'Subtitles';
+        subBtn.disabled = isDrmProtected;
+        subBtn.setAttribute('aria-label', `Choose subtitles for ${displayTitle}`);
+        subBtn.addEventListener('click', () => {
+          if (!variantsBox.hidden) {
+            variantsBox.hidden = true;
+            uiState.variantsOpen = false;
+            syncCardSettings = null;
+            return;
+          }
+          uiState.variantsOpen = true;
+          syncCardSettings = renderDirectSubtitlesBox(variantsBox, item, displayTitle);
+        });
+        actions.appendChild(subBtn);
+        if (uiState.variantsOpen && !isDrmProtected) {
+          syncCardSettings = renderDirectSubtitlesBox(variantsBox, item, displayTitle);
+        }
+      }
     } else if (item.kind === 'hls') {
       const dlBestBtn = document.createElement('button');
       dlBestBtn.type = 'button';
@@ -669,18 +2286,24 @@ function renderVideos(tabState) {
         dlBestBtn.addEventListener('click', async () => {
           dlBestBtn.disabled = true;
           setStatus('Preparing HLS stream…');
-          const res = await chrome.runtime.sendMessage({
-            type: 'START_HLS_DOWNLOAD',
-            url: item.url,
-            audioUrl: item.audioUrl || null,
-            title: displayTitle,
-            tabId: currentTab?.id
-          });
-          dlBestBtn.disabled = false;
-          if (!res?.ok) {
-            setStatus(res?.error || 'Could not start stream download.');
-          } else {
-            setStatus('Downloading stream segments…');
+          try {
+            const res = await startDownload({
+              type: 'START_HLS_DOWNLOAD',
+              url: item.url,
+              audioUrl: item.audioUrl || null,
+              title: displayTitle,
+              tabId: currentTab?.id
+            });
+            if (!res?.ok) {
+              setStatus(res?.error || 'Could not start stream download.');
+            } else {
+              const feedback = formatStartFeedback(res, displayTitle);
+              setStatus(feedback.statusText);
+            }
+          } catch (err) {
+            setStatus(err?.message || 'Could not start stream download.');
+          } finally {
+            dlBestBtn.disabled = false;
           }
         });
       }
@@ -695,29 +2318,41 @@ function renderVideos(tabState) {
       qualitiesBtn.addEventListener('click', async () => {
         if (!variantsBox.hidden) {
           variantsBox.hidden = true;
+          uiState.variantsOpen = false;
+          syncCardSettings = null;
           return;
         }
         if (inspectedHlsCache.has(item.url)) {
-          renderHlsVariantsBox(variantsBox, item, displayTitle, inspectedHlsCache.get(item.url));
+          uiState.variantsOpen = true;
+          syncCardSettings = renderHlsVariantsBox(variantsBox, item, displayTitle, inspectedHlsCache.get(item.url));
           return;
         }
         qualitiesBtn.disabled = true;
         qualitiesBtn.textContent = 'Loading…';
-        const res = await chrome.runtime.sendMessage({
-          type: 'INSPECT_HLS',
-          url: item.url,
-          tabId: currentTab?.id
-        });
-        qualitiesBtn.disabled = false;
-        qualitiesBtn.textContent = 'Qualities';
-        if (res?.ok && res.parsed) {
-          inspectedHlsCache.set(item.url, res.parsed);
-          renderHlsVariantsBox(variantsBox, item, displayTitle, res.parsed);
-        } else {
-          setStatus(res?.error || 'Could not inspect stream qualities.');
+        try {
+          const res = await chrome.runtime.sendMessage({
+            type: 'INSPECT_HLS',
+            url: item.url,
+            tabId: currentTab?.id
+          });
+          if (res?.ok && res.parsed) {
+            inspectedHlsCache.set(item.url, res.parsed);
+            uiState.variantsOpen = true;
+            syncCardSettings = renderHlsVariantsBox(variantsBox, item, displayTitle, res.parsed);
+          } else {
+            setStatus(res?.error || 'Could not inspect stream qualities.');
+          }
+        } catch (err) {
+          setStatus(err?.message || 'Could not inspect stream qualities.');
+        } finally {
+          qualitiesBtn.disabled = false;
+          qualitiesBtn.textContent = 'Qualities';
         }
       });
       actions.appendChild(qualitiesBtn);
+      if (uiState.variantsOpen && inspectedHlsCache.has(item.url) && !isDrmProtected) {
+        syncCardSettings = renderHlsVariantsBox(variantsBox, item, displayTitle, inspectedHlsCache.get(item.url));
+      }
     } else if (item.kind === 'dash') {
       const dlDashBtn = document.createElement('button');
       dlDashBtn.type = 'button';
@@ -731,17 +2366,23 @@ function renderVideos(tabState) {
         dlDashBtn.addEventListener('click', async () => {
           dlDashBtn.disabled = true;
           setStatus('Preparing DASH stream…');
-          const res = await chrome.runtime.sendMessage({
-            type: 'START_DASH_DOWNLOAD',
-            url: item.url,
-            title: displayTitle,
-            tabId: currentTab?.id
-          });
-          dlDashBtn.disabled = false;
-          if (!res?.ok) {
-            setStatus(res?.error || 'Could not start DASH download.');
-          } else {
-            setStatus('Downloading DASH stream…');
+          try {
+            const res = await startDownload({
+              type: 'START_DASH_DOWNLOAD',
+              url: item.url,
+              title: displayTitle,
+              tabId: currentTab?.id
+            });
+            if (!res?.ok) {
+              setStatus(res?.error || 'Could not start DASH download.');
+            } else {
+              const feedback = formatStartFeedback(res, displayTitle);
+              setStatus(feedback.statusText);
+            }
+          } catch (err) {
+            setStatus(err?.message || 'Could not start DASH download.');
+          } finally {
+            dlDashBtn.disabled = false;
           }
         });
       }
@@ -756,29 +2397,41 @@ function renderVideos(tabState) {
       qualitiesBtn.addEventListener('click', async () => {
         if (!variantsBox.hidden) {
           variantsBox.hidden = true;
+          uiState.variantsOpen = false;
+          syncCardSettings = null;
           return;
         }
         if (inspectedDashCache.has(item.url)) {
-          renderDashVariantsBox(variantsBox, item, displayTitle, inspectedDashCache.get(item.url));
+          uiState.variantsOpen = true;
+          syncCardSettings = renderDashVariantsBox(variantsBox, item, displayTitle, inspectedDashCache.get(item.url));
           return;
         }
         qualitiesBtn.disabled = true;
         qualitiesBtn.textContent = 'Loading…';
-        const res = await chrome.runtime.sendMessage({
-          type: 'INSPECT_DASH',
-          url: item.url,
-          tabId: currentTab?.id
-        });
-        qualitiesBtn.disabled = false;
-        qualitiesBtn.textContent = 'Qualities';
-        if (res?.ok && res.parsed) {
-          inspectedDashCache.set(item.url, res.parsed);
-          renderDashVariantsBox(variantsBox, item, displayTitle, res.parsed);
-        } else {
-          setStatus(res?.error || 'Could not inspect DASH qualities.');
+        try {
+          const res = await chrome.runtime.sendMessage({
+            type: 'INSPECT_DASH',
+            url: item.url,
+            tabId: currentTab?.id
+          });
+          if (res?.ok && res.parsed) {
+            inspectedDashCache.set(item.url, res.parsed);
+            uiState.variantsOpen = true;
+            syncCardSettings = renderDashVariantsBox(variantsBox, item, displayTitle, res.parsed);
+          } else {
+            setStatus(res?.error || 'Could not inspect DASH qualities.');
+          }
+        } catch (err) {
+          setStatus(err?.message || 'Could not inspect DASH qualities.');
+        } finally {
+          qualitiesBtn.disabled = false;
+          qualitiesBtn.textContent = 'Qualities';
         }
       });
       actions.appendChild(qualitiesBtn);
+      if (uiState.variantsOpen && inspectedDashCache.has(item.url) && !isDrmProtected) {
+        syncCardSettings = renderDashVariantsBox(variantsBox, item, displayTitle, inspectedDashCache.get(item.url));
+      }
     } else if (item.kind === 'mse') {
       const dlMseBtn = document.createElement('button');
       dlMseBtn.type = 'button';
@@ -799,18 +2452,24 @@ function renderVideos(tabState) {
               ? 'Exporting buffered MSE stream…'
               : 'FFmpeg Companion required for MSE download…'
           );
-          const res = await chrome.runtime.sendMessage({
-            type: 'START_MSE_DOWNLOAD',
-            tabId: currentTab?.id,
-            frameId: item.frameId,
-            streamId: item.streamId,
-            title: displayTitle
-          });
-          dlMseBtn.disabled = false;
-          if (!res?.ok) {
-            setStatus(res?.error || 'Could not export MSE stream.');
-          } else {
-            setStatus('Saving MSE stream via FFmpeg Companion…');
+          try {
+            const res = await startDownload({
+              type: 'START_MSE_DOWNLOAD',
+              tabId: currentTab?.id,
+              frameId: item.frameId,
+              streamId: item.streamId,
+              title: displayTitle
+            });
+            if (!res?.ok) {
+              setStatus(res?.error || 'Could not export MSE stream.');
+            } else {
+              const feedback = formatStartFeedback(res, displayTitle);
+              setStatus(feedback.statusText);
+            }
+          } catch (err) {
+            setStatus(err?.message || 'Could not export MSE stream.');
+          } finally {
+            dlMseBtn.disabled = false;
           }
         });
       }
@@ -818,6 +2477,51 @@ function renderVideos(tabState) {
 
       if (!latestCompanion.connected) {
         actions.appendChild(createBadge('Companion required', 'badge-warn'));
+      }
+    }
+
+    if (isEligible) {
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'btn btn-secondary btn-sm';
+      moreBtn.textContent = 'More';
+      moreBtn.setAttribute('aria-label', `More export options for ${displayTitle}`);
+      moreBtn.setAttribute('aria-expanded', uiState.exportOpen ? 'true' : 'false');
+      moreBtn.addEventListener('click', () => {
+        if (!exportBox.hidden) {
+          exportBox.hidden = true;
+          uiState.exportOpen = false;
+          moreBtn.setAttribute('aria-expanded', 'false');
+          return;
+        }
+        uiState.exportOpen = true;
+        exportBox.hidden = false;
+        moreBtn.setAttribute('aria-expanded', 'true');
+        mountExportPanel();
+      });
+      actions.appendChild(moreBtn);
+
+      if (itemHost) {
+        const domainRow = document.createElement('div');
+        domainRow.className = 'export-domain-row';
+        const domainLabel = document.createElement('span');
+        domainLabel.className = 'export-domain-label';
+        domainLabel.textContent = itemHost;
+        domainToggleBtn = document.createElement('button');
+        domainToggleBtn.type = 'button';
+        domainToggleBtn.className = 'btn btn-ghost btn-xs';
+        domainToggleBtn.addEventListener('click', () => {
+          toggleHiddenDomain(itemHost);
+        });
+        syncDomainToggle();
+        domainRow.appendChild(domainLabel);
+        domainRow.appendChild(domainToggleBtn);
+        exportBox.appendChild(domainRow);
+      }
+
+      if (uiState.exportOpen) {
+        exportBox.hidden = false;
+        mountExportPanel();
       }
     }
 
@@ -835,29 +2539,281 @@ function renderVideos(tabState) {
 
     li.appendChild(actions);
     li.appendChild(variantsBox);
-    elements.videosList.appendChild(li);
+    if (isEligible) {
+      li.appendChild(exportBox);
+    }
+
+    entry = {
+      li,
+      top,
+      item,
+      displayTitle,
+      checkbox,
+      batchKey,
+      controlsSig,
+      metaSig,
+      syncSettings: () => {
+        syncCardSettings?.();
+        if (isEligible) syncExportSettings();
+      }
+    };
+    videoCardEntries.set(itemKey, entry);
+
+    const existingAtIndex = elements.videosList.children[i];
+    if (existingAtIndex !== li) {
+      elements.videosList.insertBefore(li, existingAtIndex || null);
+    }
+  }
+
+  for (const [key, entry] of videoCardEntries.entries()) {
+    if (!activeKeys.has(key)) {
+      entry.li.remove();
+      videoCardEntries.delete(key);
+    }
   }
 }
 
-function renderSettings(settings = {}) {
-  elements.optSubfolder.checked = Boolean(settings.subfolder);
-  elements.optSaveAs.checked = Boolean(settings.saveAs);
-  elements.optAutoReload.checked = settings.autoReload !== false;
+function updateSettingsHint(errorText = '') {
+  if (!elements.settingsHint) return;
+  if (errorText) {
+    elements.settingsHint.className = 'settings-hint is-error';
+    elements.settingsHint.textContent = errorText;
+    elements.settingsHint.hidden = false;
+    return;
+  }
+  const format = normalizeOutputFormat(elements.optOutputFormat?.value ?? latestSettings.outputFormat);
+  const subMode = normalizeSubtitleMode(elements.optSubtitleMode?.value ?? latestSettings.subtitleMode);
+  if (format === 'mkv' && !latestCompanion.connected) {
+    elements.settingsHint.className = 'settings-hint is-warn';
+    elements.settingsHint.textContent = 'MKV applies to streams only and requires FFmpeg Companion.';
+    elements.settingsHint.hidden = false;
+  } else if (subMode === 'embed' && !latestCompanion.connected) {
+    elements.settingsHint.className = 'settings-hint is-warn';
+    elements.settingsHint.textContent = 'Embedding subtitles requires FFmpeg Companion.';
+    elements.settingsHint.hidden = false;
+  } else if (format === 'mkv') {
+    elements.settingsHint.className = 'settings-hint';
+    elements.settingsHint.textContent = 'MKV applies to HLS, DASH, and MSE streams only.';
+    elements.settingsHint.hidden = false;
+  } else {
+    elements.settingsHint.className = 'settings-hint';
+    elements.settingsHint.textContent = '';
+    elements.settingsHint.hidden = true;
+  }
+}
+
+function renderSettings(settings = {}, { preserveFocused = false } = {}) {
+  const normalized = normalizeSettings(settings);
+  latestSettings = normalized;
+
+  const active = preserveFocused ? document.activeElement : null;
+  const setIfUnfocused = (el, apply) => {
+    if (!el || (active && active === el)) return;
+    apply(el);
+  };
+
+  setIfUnfocused(elements.optMaxConcurrent, (el) => {
+    el.value = String(normalized.maxConcurrent);
+  });
+  setIfUnfocused(elements.optMaxHeight, (el) => {
+    el.value = String(normalized.maxHeight);
+  });
+  setIfUnfocused(elements.optOutputFormat, (el) => {
+    el.value = normalized.outputFormat;
+  });
+  setIfUnfocused(elements.optAudioLang, (el) => {
+    el.value = normalized.audioLanguage;
+  });
+  setIfUnfocused(elements.optSubtitleMode, (el) => {
+    el.value = normalized.subtitleMode;
+  });
+  setIfUnfocused(elements.optSubtitleLang, (el) => {
+    el.value = normalized.subtitleLanguage;
+  });
+  setIfUnfocused(elements.optSubfolder, (el) => {
+    el.value = normalized.subfolder;
+  });
+  setIfUnfocused(elements.optSaveAs, (el) => {
+    el.checked = normalized.saveAs;
+  });
+  setIfUnfocused(elements.optAutoReload, (el) => {
+    el.checked = normalized.autoReload;
+  });
+  setIfUnfocused(elements.optFilenameTemplate, (el) => {
+    el.value = normalized.filenameTemplate;
+  });
+  setIfUnfocused(elements.optOrganizeBy, (el) => {
+    el.value = normalized.organizeBy;
+  });
+  setIfUnfocused(elements.optMinDuration, (el) => {
+    el.value = String(normalized.minDuration);
+  });
+  setIfUnfocused(elements.optMinSizeMB, (el) => {
+    el.value = String(normalized.minSizeMB);
+  });
+  setIfUnfocused(elements.optHiddenDomains, (el) => {
+    el.value = formatHiddenDomains(normalized.hiddenDomains);
+  });
+  setIfUnfocused(elements.optHideAds, (el) => {
+    el.checked = normalized.hideAds;
+  });
+  setIfUnfocused(elements.optHistoryEnabled, (el) => {
+    el.checked = normalized.historyEnabled;
+  });
+
+  if (elements.optSubtitleLang) {
+    elements.optSubtitleLang.disabled = normalized.subtitleMode === 'off';
+  }
+
+  if (elements.historyNote) {
+    elements.historyNote.textContent = normalized.historyEnabled
+      ? 'Stored locally (up to 200 items). Turning off clears saved history.'
+      : 'History is off in settings. Turning off clears saved history.';
+  }
+
+  updateSettingsHint(settingsErrorMessage);
+  syncOpenVariantControls();
 }
 
 async function settingsChanged(statusText = 'Settings saved.') {
-  await chrome.runtime.sendMessage({
-    type: 'SAVE_SETTINGS',
-    settings: {
-      subfolder: elements.optSubfolder.checked ? 'Video Downloader' : '',
-      saveAs: elements.optSaveAs.checked,
-      autoReload: elements.optAutoReload.checked
+  const audioCheck = validateLanguageTag(elements.optAudioLang?.value ?? '', 'Audio language');
+  if (!audioCheck.ok) {
+    settingsErrorMessage = audioCheck.error;
+    updateSettingsHint(audioCheck.error);
+    setStatus(audioCheck.error);
+    return;
+  }
+
+  const subLangCheck = validateLanguageTag(elements.optSubtitleLang?.value ?? '', 'Subtitle language');
+  if (!subLangCheck.ok) {
+    settingsErrorMessage = subLangCheck.error;
+    updateSettingsHint(subLangCheck.error);
+    setStatus(subLangCheck.error);
+    return;
+  }
+
+  const subfolderCheck = validateSubfolder(elements.optSubfolder?.value ?? '');
+  if (!subfolderCheck.ok) {
+    settingsErrorMessage = subfolderCheck.error;
+    updateSettingsHint(subfolderCheck.error);
+    setStatus(subfolderCheck.error);
+    return;
+  }
+
+  const templateCheck = validateFilenameTemplate(elements.optFilenameTemplate?.value ?? '');
+  if (!templateCheck.ok) {
+    settingsErrorMessage = templateCheck.error;
+    updateSettingsHint(templateCheck.error);
+    setStatus(templateCheck.error);
+    return;
+  }
+
+  const minDurationCheck = validateMinDuration(elements.optMinDuration?.value ?? '');
+  if (!minDurationCheck.ok) {
+    settingsErrorMessage = minDurationCheck.error;
+    updateSettingsHint(minDurationCheck.error);
+    setStatus(minDurationCheck.error);
+    return;
+  }
+
+  const minSizeCheck = validateMinSizeMB(elements.optMinSizeMB?.value ?? '');
+  if (!minSizeCheck.ok) {
+    settingsErrorMessage = minSizeCheck.error;
+    updateSettingsHint(minSizeCheck.error);
+    setStatus(minSizeCheck.error);
+    return;
+  }
+
+  const hiddenDomainsCheck = validateHiddenDomains(elements.optHiddenDomains?.value ?? '');
+  if (!hiddenDomainsCheck.ok) {
+    settingsErrorMessage = hiddenDomainsCheck.error;
+    updateSettingsHint(hiddenDomainsCheck.error);
+    setStatus(hiddenDomainsCheck.error);
+    return;
+  }
+
+  const nextHistoryEnabled = elements.optHistoryEnabled
+    ? Boolean(elements.optHistoryEnabled.checked)
+    : latestSettings.historyEnabled;
+
+  if (latestSettings.historyEnabled && !nextHistoryEnabled && latestHistory.length > 0) {
+    const confirmed = await requestUserConfirmation({
+      text: 'Turning off history will clear your saved download history. Continue?',
+      confirmLabel: 'Turn off & clear',
+      cancelLabel: 'Cancel'
+    });
+    if (!confirmed) {
+      if (elements.optHistoryEnabled) {
+        elements.optHistoryEnabled.checked = true;
+      }
+      setStatus('Kept local history enabled.');
+      return;
     }
-  });
-  setStatus(statusText);
+  }
+
+  settingsErrorMessage = '';
+  const nextSettings = {
+    maxConcurrent: normalizeMaxConcurrent(elements.optMaxConcurrent?.value),
+    maxHeight: normalizeMaxHeight(elements.optMaxHeight?.value),
+    outputFormat: normalizeOutputFormat(elements.optOutputFormat?.value),
+    audioLanguage: audioCheck.value,
+    subtitleMode: normalizeSubtitleMode(elements.optSubtitleMode?.value),
+    subtitleLanguage: subLangCheck.value,
+    saveAs: Boolean(elements.optSaveAs?.checked),
+    subfolder: subfolderCheck.value,
+    autoReload: Boolean(elements.optAutoReload?.checked),
+    historyEnabled: nextHistoryEnabled,
+    filenameTemplate: templateCheck.value,
+    organizeBy: normalizeOrganizeBy(elements.optOrganizeBy?.value ?? latestSettings.organizeBy),
+    minDuration: minDurationCheck.value,
+    minSizeMB: minSizeCheck.value,
+    hiddenDomains: hiddenDomainsCheck.value,
+    hideAds: elements.optHideAds ? Boolean(elements.optHideAds.checked) : latestSettings.hideAds
+  };
+
+  if (elements.optSubtitleLang) {
+    elements.optSubtitleLang.disabled = nextSettings.subtitleMode === 'off';
+  }
+  updateSettingsHint('');
+
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'SAVE_SETTINGS',
+      settings: nextSettings
+    });
+    if (!res?.ok) {
+      const errMsg = res?.error || 'Could not save settings.';
+      settingsErrorMessage = errMsg;
+      renderSettings(res?.settings || latestSettings, { preserveFocused: false });
+      setStatus(errMsg);
+      return;
+    }
+
+    settingsErrorMessage = '';
+    renderSettings(res.settings || nextSettings, { preserveFocused: false });
+    if (latestTabState) {
+      renderVideos(latestTabState);
+    }
+    if (!latestSettings.historyEnabled) {
+      renderHistory([]);
+    }
+
+    if (latestSettings.outputFormat === 'mkv' && !latestCompanion.connected) {
+      setStatus('MKV saved for streams (connect FFmpeg Companion to use).');
+    } else if (latestSettings.subtitleMode === 'embed' && !latestCompanion.connected) {
+      setStatus('Embed saved (connect FFmpeg Companion to use).');
+    } else {
+      setStatus(statusText);
+    }
+  } catch (err) {
+    const errMsg = err?.message || 'Could not save settings.';
+    settingsErrorMessage = errMsg;
+    renderSettings(latestSettings, { preserveFocused: false });
+    setStatus(errMsg);
+  }
 }
 
-async function refreshState() {
+async function refreshState({ jobsOnly = false, historyOnly = false, preserveFocusedSettings = false } = {}) {
   if (!currentTab) return;
   const state = await chrome.runtime.sendMessage({
     type: 'GET_TAB_STATE',
@@ -866,9 +2822,24 @@ async function refreshState() {
 
   if (!state) return;
 
+  if (jobsOnly) {
+    renderJobs(state.jobs || []);
+    return;
+  }
+
+  if (historyOnly) {
+    renderHistory(state.history);
+    return;
+  }
+
   renderCompanionBanner(state.companion, state.extensionId);
-  renderSettings(state.settings);
-  renderJobs(state.jobs);
+  if (state.settings) {
+    renderSettings(state.settings, { preserveFocused: preserveFocusedSettings });
+  } else {
+    updateSettingsHint(settingsErrorMessage);
+  }
+  renderJobs(state.jobs || []);
+  renderHistory(state.history);
   renderVideos(state);
 }
 
@@ -891,6 +2862,8 @@ async function init() {
       if (state) {
         renderCompanionBanner(state.companion, state.extensionId);
         if (state.settings) renderSettings(state.settings);
+        if (state.jobs) renderJobs(state.jobs);
+        renderHistory(state.history);
       }
     } catch {
       // Ignore if background is still waking up
@@ -986,21 +2959,214 @@ elements.clearBtn.addEventListener('click', async () => {
 });
 
 elements.clearJobsBtn.addEventListener('click', async () => {
-  await chrome.runtime.sendMessage({ type: 'CLEAR_FINISHED_JOBS' });
-  await refreshState();
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'CLEAR_FINISHED_JOBS' });
+    if (res && res.ok === false) {
+      setStatus(res.error || 'Could not clear finished downloads.');
+      return;
+    }
+  } catch (err) {
+    setStatus(err?.message || 'Could not clear finished downloads.');
+    return;
+  }
+  await refreshState({ jobsOnly: true });
 });
 
+elements.optMaxConcurrent.addEventListener('change', () => settingsChanged('Simultaneous downloads setting saved.'));
+elements.optMaxHeight.addEventListener('change', () => settingsChanged('Max quality setting saved.'));
+elements.optOutputFormat.addEventListener('change', () => settingsChanged('Stream format setting saved.'));
+elements.optAudioLang.addEventListener('change', () => settingsChanged('Audio language saved.'));
+elements.optSubtitleMode.addEventListener('change', () => settingsChanged('Subtitle mode saved.'));
+elements.optSubtitleLang.addEventListener('change', () => settingsChanged('Subtitle language saved.'));
 elements.optSubfolder.addEventListener('change', () => settingsChanged('Download folder setting saved.'));
-
 elements.optSaveAs.addEventListener('change', () => settingsChanged('Save prompt setting saved.'));
-
 elements.optAutoReload.addEventListener('change', () =>
   settingsChanged(elements.optAutoReload.checked ? 'Auto-reload enabled.' : 'Auto-reload disabled.')
 );
 
+if (elements.duplicateConfirmYes) {
+  elements.duplicateConfirmYes.addEventListener('click', () => settlePendingConfirmation(true));
+}
+if (elements.duplicateConfirmNo) {
+  elements.duplicateConfirmNo.addEventListener('click', () => settlePendingConfirmation(false));
+}
+if (elements.duplicateConfirm) {
+  elements.duplicateConfirm.addEventListener('keydown', (event) => {
+    if (event?.key === 'Escape') {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      settlePendingConfirmation(false);
+    }
+  });
+}
+
+if (elements.toggleHiddenBtn) {
+  elements.toggleHiddenBtn.addEventListener('click', () => {
+    showHidden = !showHidden;
+    if (latestTabState) {
+      renderVideos(latestTabState);
+    }
+  });
+}
+
+if (elements.selectAllBtn) {
+  elements.selectAllBtn.addEventListener('click', () => {
+    for (const entry of renderedBatchEntries) {
+      selectedBatchKeys.add(entry.batchKey);
+    }
+    syncCardCheckboxes();
+    syncBatchToolbar();
+  });
+}
+
+if (elements.clearSelectionBtn) {
+  elements.clearSelectionBtn.addEventListener('click', () => {
+    selectedBatchKeys.clear();
+    syncCardCheckboxes();
+    syncBatchToolbar();
+  });
+}
+
+if (elements.batchDownloadBtn) {
+  elements.batchDownloadBtn.addEventListener('click', async () => {
+    if (!currentTab || selectedBatchKeys.size === 0) return;
+    const selectedEntries = [];
+    const seenKeys = new Set();
+    for (const entry of renderedBatchEntries) {
+      if (!selectedBatchKeys.has(entry.batchKey) || seenKeys.has(entry.batchKey)) continue;
+      seenKeys.add(entry.batchKey);
+      selectedEntries.push(entry);
+    }
+    const eligibleItems = dedupeBatchItems(selectedEntries.map((entry) => entry.item));
+    const titleByItem = new Map(selectedEntries.map((entry) => [entry.item, entry.title]));
+    const batchPayloads = eligibleItems
+      .map((item) => buildStartPayload(item, titleByItem.get(item) || 'Video', currentTab.id))
+      .filter(Boolean);
+
+    if (batchPayloads.length === 0) {
+      setStatus('No eligible videos selected.');
+      return;
+    }
+
+    elements.batchDownloadBtn.disabled = true;
+    setStatus(`Starting ${batchPayloads.length} ${batchPayloads.length === 1 ? 'download' : 'downloads'}…`);
+    try {
+      const res = await startDownload({
+        type: 'START_BATCH',
+        tabId: currentTab.id,
+        items: batchPayloads
+      });
+      if (!res?.ok) {
+        setStatus(res?.error || 'Could not start batch download.');
+        return;
+      }
+      const total = Number(res.count ?? batchPayloads.length) || batchPayloads.length;
+      const queued = Number(res.queued ?? 0) || 0;
+      const started = Math.max(0, total - queued);
+      if (queued > 0 && started === 0) {
+        setStatus(`Queued ${queued} ${queued === 1 ? 'download' : 'downloads'}.`);
+      } else if (queued > 0) {
+        setStatus(`Started ${started}, queued ${queued} downloads.`);
+      } else {
+        setStatus(`Started ${total} ${total === 1 ? 'download' : 'downloads'}.`);
+      }
+      selectedBatchKeys.clear();
+      syncCardCheckboxes();
+    } catch (err) {
+      setStatus(err?.message || 'Could not start batch download.');
+    } finally {
+      syncBatchToolbar();
+    }
+  });
+}
+
+if (elements.optFilenameTemplate) {
+  elements.optFilenameTemplate.addEventListener('change', () => settingsChanged('Filename template saved.'));
+}
+if (elements.optOrganizeBy) {
+  elements.optOrganizeBy.addEventListener('change', () => settingsChanged('Organization setting saved.'));
+}
+if (elements.optMinDuration) {
+  elements.optMinDuration.addEventListener('change', () => settingsChanged('Minimum duration filter saved.'));
+}
+if (elements.optMinSizeMB) {
+  elements.optMinSizeMB.addEventListener('change', () => settingsChanged('Minimum size filter saved.'));
+}
+if (elements.optHiddenDomains) {
+  elements.optHiddenDomains.addEventListener('change', () => settingsChanged('Hidden domains saved.'));
+}
+if (elements.optHideAds) {
+  elements.optHideAds.addEventListener('change', () =>
+    settingsChanged(elements.optHideAds.checked ? 'Likely ads hidden.' : 'Likely ads shown.')
+  );
+}
+if (elements.optHistoryEnabled) {
+  elements.optHistoryEnabled.addEventListener('change', () =>
+    settingsChanged(
+      elements.optHistoryEnabled.checked
+        ? 'Local download history enabled.'
+        : 'Local download history disabled and cleared.'
+    )
+  );
+}
+
+if (elements.clearHistoryBtn) {
+  elements.clearHistoryBtn.addEventListener('click', async () => {
+    const confirmed = await requestUserConfirmation({
+      text: 'Clear all saved local download history?',
+      confirmLabel: 'Clear history',
+      cancelLabel: 'Cancel'
+    });
+    if (!confirmed) {
+      setStatus('History clear cancelled.');
+      return;
+    }
+
+    elements.clearHistoryBtn.disabled = true;
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'CLEAR_HISTORY' });
+      if (!res?.ok) {
+        setStatus(res?.error || 'Could not clear history.');
+        return;
+      }
+      renderHistory([]);
+      setStatus('Download history cleared.');
+    } catch (err) {
+      setStatus(err?.message || 'Could not clear history.');
+    } finally {
+      elements.clearHistoryBtn.disabled = false;
+    }
+  });
+}
+
+if (typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      stopDirectJobPolling();
+    } else {
+      scheduleDirectJobPolling(latestJobs);
+    }
+  });
+}
+
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName === 'session' && (changes.tabMedia || changes.tabMeta || changes.downloadJobs)) {
-    refreshState().catch(() => {});
+  if (areaName === 'session') {
+    const mediaChanged = Boolean(changes.tabMedia || changes.tabMeta);
+    const jobsChanged = Boolean(changes.downloadJobs);
+    if (mediaChanged) {
+      refreshState({ jobsOnly: false, preserveFocusedSettings: true }).catch(() => {});
+    } else if (jobsChanged) {
+      refreshState({ jobsOnly: true }).catch(() => {});
+    }
+  } else if (areaName === 'local') {
+    if (changes.userSettings?.newValue) {
+      renderSettings(changes.userSettings.newValue, { preserveFocused: true });
+      if (latestTabState) {
+        renderVideos(latestTabState);
+      }
+    }
+    if (changes.downloadHistory) {
+      refreshState({ historyOnly: true }).catch(() => {});
+    }
   }
 });
 

@@ -40,9 +40,17 @@
       </div>
     </section>
 
+    <section id="duplicate-confirm" class="confirm-banner" role="alertdialog" aria-live="assertive" aria-labelledby="duplicate-confirm-text" hidden>
+      <p id="duplicate-confirm-text" class="confirm-banner-text">This download already exists. Download again?</p>
+      <div class="confirm-banner-actions">
+        <button type="button" id="duplicate-confirm-yes" class="btn btn-primary btn-xs">Download again</button>
+        <button type="button" id="duplicate-confirm-no" class="btn btn-ghost btn-xs">Cancel</button>
+      </div>
+    </section>
+
     <section id="jobs-section" class="section" aria-labelledby="jobs-heading" hidden>
       <div class="section-header">
-        <h2 id="jobs-heading">Stream Downloads</h2>
+        <h2 id="jobs-heading">Downloads</h2>
         <button type="button" id="clear-jobs-btn" class="btn btn-ghost btn-xs">Clear finished</button>
       </div>
       <ul id="jobs-list" class="card-list"></ul>
@@ -50,6 +58,20 @@
 
     <section class="section" aria-labelledby="videos-heading">
       <h2 id="videos-heading" class="visually-hidden">Detected videos on this tab</h2>
+
+      <div id="filter-bar" class="toolbar-row" hidden>
+        <span id="filter-summary" class="toolbar-summary"></span>
+        <button type="button" id="toggle-hidden-btn" class="btn btn-ghost btn-xs" aria-pressed="false">Show hidden</button>
+      </div>
+
+      <div id="batch-bar" class="toolbar-row batch-bar" hidden>
+        <div class="toolbar-group">
+          <button type="button" id="select-all-btn" class="btn btn-ghost btn-xs">Select all</button>
+          <button type="button" id="clear-selection-btn" class="btn btn-ghost btn-xs">Clear</button>
+        </div>
+        <button type="button" id="batch-download-btn" class="btn btn-primary btn-xs" disabled>Download selected</button>
+      </div>
+
       <ul id="videos-list" class="card-list"></ul>
 
       <div id="empty-state" class="empty-state" hidden>
@@ -67,18 +89,135 @@
     <details class="settings-disclosure">
       <summary>Download settings</summary>
       <div class="settings-body">
-        <label class="checkbox-row" for="opt-subfolder">
-          <input type="checkbox" id="opt-subfolder">
-          <span>Save inside <code>Downloads/Video Downloader</code></span>
-        </label>
+        <div class="settings-grid">
+          <div class="field-group">
+            <label class="field-label" for="opt-max-concurrent">Simultaneous downloads</label>
+            <select id="opt-max-concurrent" class="field-control">
+              <option value="1">1</option>
+              <option value="2" selected>2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="opt-max-height">Max quality</label>
+            <select id="opt-max-height" class="field-control">
+              <option value="0" selected>Best</option>
+              <option value="2160">2160p (4K)</option>
+              <option value="1080">1080p</option>
+              <option value="720">720p</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="opt-output-format">Stream format</label>
+            <select id="opt-output-format" class="field-control">
+              <option value="mp4" selected>MP4</option>
+              <option value="mkv">MKV (Companion)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="opt-audio-lang">Audio language</label>
+            <input type="text" id="opt-audio-lang" class="field-control" list="lang-suggestions" placeholder="Auto" spellcheck="false" autocomplete="off">
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="opt-subtitle-mode">Subtitles</label>
+            <select id="opt-subtitle-mode" class="field-control">
+              <option value="off" selected>Off</option>
+              <option value="sidecar">Separate file</option>
+              <option value="embed">Embed (Companion)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="opt-subtitle-lang">Subtitle language</label>
+            <input type="text" id="opt-subtitle-lang" class="field-control" list="lang-suggestions" placeholder="Auto" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="opt-subfolder">Subfolder under <code>Downloads</code></label>
+          <input type="text" id="opt-subfolder" class="field-control" value="FreeVideoDownloader" placeholder="Blank for Downloads root" spellcheck="false" autocomplete="off">
+        </div>
+        <p id="settings-hint" class="settings-hint" aria-live="polite" hidden></p>
         <label class="checkbox-row" for="opt-save-as">
           <input type="checkbox" id="opt-save-as">
-          <span>Ask where to save each file</span>
+          <span>Ask where to save each file (browser-saved files)</span>
         </label>
         <label class="checkbox-row" for="opt-auto-reload">
           <input type="checkbox" id="opt-auto-reload" checked>
           <span>Auto-reload on local file changes (dev watcher)</span>
         </label>
+
+        <details class="settings-subdisclosure">
+          <summary>Naming, organization &amp; filters</summary>
+          <div class="settings-subbody">
+            <div class="field-group">
+              <label class="field-label" for="opt-filename-template">Filename template</label>
+              <input type="text" id="opt-filename-template" class="field-control" placeholder="Default ({title})" spellcheck="false" autocomplete="off">
+              <p class="settings-hint">Tokens: <code>{title}</code> <code>{quality}</code> <code>{language}</code> <code>{date}</code> <code>{site}</code> <code>{type}</code></p>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="opt-organize-by">Organize downloads</label>
+              <select id="opt-organize-by" class="field-control">
+                <option value="none" selected>None</option>
+                <option value="site">By site</option>
+                <option value="date">By date</option>
+                <option value="type">By type</option>
+              </select>
+            </div>
+            <div class="settings-grid">
+              <div class="field-group">
+                <label class="field-label" for="opt-min-duration">Min duration (sec)</label>
+                <input type="number" id="opt-min-duration" class="field-control" min="0" step="1" value="0">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="opt-min-size-mb">Min size (MB)</label>
+                <input type="number" id="opt-min-size-mb" class="field-control" min="0" step="0.5" value="0">
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="opt-hidden-domains">Hidden domains</label>
+              <input type="text" id="opt-hidden-domains" class="field-control" placeholder="e.g. ads.example.com" spellcheck="false" autocomplete="off">
+            </div>
+            <label class="checkbox-row" for="opt-hide-ads">
+              <input type="checkbox" id="opt-hide-ads">
+              <span>Hide likely ads (reversible)</span>
+            </label>
+            <label class="checkbox-row" for="opt-history-enabled">
+              <input type="checkbox" id="opt-history-enabled">
+              <span>Keep local download history (turning off clears it)</span>
+            </label>
+          </div>
+        </details>
+      </div>
+      <datalist id="lang-suggestions">
+        <option value="en"></option>
+        <option value="es"></option>
+        <option value="fr"></option>
+        <option value="de"></option>
+        <option value="ja"></option>
+        <option value="ko"></option>
+        <option value="zh"></option>
+        <option value="pt"></option>
+        <option value="it"></option>
+        <option value="ru"></option>
+        <option value="ar"></option>
+        <option value="hi"></option>
+        <option value="tl"></option>
+        <option value="fil"></option>
+      </datalist>
+    </details>
+
+    <details id="history-disclosure" class="settings-disclosure">
+      <summary class="disclosure-summary-row">
+        <span>History</span>
+        <span id="history-count" class="badge badge-muted" hidden>0</span>
+      </summary>
+      <div class="settings-body">
+        <div class="history-toolbar">
+          <p id="history-note" class="settings-hint">History is off in settings.</p>
+          <button type="button" id="clear-history-btn" class="btn btn-ghost btn-xs" hidden>Clear history</button>
+        </div>
+        <ul id="history-list" class="history-list"></ul>
+        <p id="history-empty" class="history-empty">No download history recorded yet.</p>
       </div>
     </details>
   </main>

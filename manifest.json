@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Free Video Downloader",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Detects videos playing on the current webpage and downloads them locally for free — no subscriptions or watermarks.",
   "icons": {
     "16": "icons/icon-16.png",

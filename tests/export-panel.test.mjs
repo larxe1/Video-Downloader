@@ -1,0 +1,568 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createExportPanel } from '../popup/export-panel.js';
+
+class FakeClassList {
+  constructor(owner) {
+    this.owner = owner;
+    this.set = new Set();
+  }
+  _syncFromString(str) {
+    this.set = new Set(String(str || '').split(/\s+/).filter(Boolean));
+  }
+  contains(name) {
+    return this.set.has(name);
+  }
+}
+
+class FakeElement {
+  constructor(tagName) {
+    this.tagName = String(tagName || 'div').toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.dataset = {};
+    this._className = '';
+    this.classList = new FakeClassList(this);
+    this._textContent = '';
+    this._value = '';
+    this.disabled = false;
+    this.hidden = false;
+    this.title = '';
+    this.id = '';
+    this.type = '';
+    this.placeholder = '';
+  }
+
+  get className() {
+    return this._className;
+  }
+  set className(val) {
+    this._className = String(val || '');
+    this.classList._syncFromString(this._className);
+  }
+
+  get textContent() {
+    if (this.children.length === 0) return this._textContent;
+    return this.children.map((c) => c.textContent).join('');
+  }
+  set textContent(val) {
+    this.children = [];
+    this._textContent = String(val ?? '');
+  }
+
+  get value() {
+    return this._value;
+  }
+  set value(val) {
+    this._value = String(val ?? '');
+  }
+
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  setAttribute(name, val) {
+    this.attributes.set(name, String(val));
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+
+  dispatch(type) {
+    const handlers = this.listeners.get(type) || [];
+    return handlers.map((fn) => fn({ type, target: this }));
+  }
+
+  setValue(val, eventType = 'input') {
+    this.value = val;
+    this.dispatch(eventType);
+    if (eventType !== 'change') this.dispatch('change');
+  }
+
+  click() {
+    if (this.disabled) return [];
+    return this.dispatch('click');
+  }
+}
+
+class FakeDocument {
+  createElement(tagName) {
+    return new FakeElement(tagName);
+  }
+}
+
+function findAll(root, predicate, out = []) {
+  if (predicate(root)) out.push(root);
+  for (const child of root.children) {
+    findAll(child, predicate, out);
+  }
+  return out;
+}
+
+function findByAriaLabel(root, substring) {
+  return findAll(root, (el) => (el.getAttribute('aria-label') || '').includes(substring))[0] || null;
+}
+
+function setupPanel(overrides = {}) {
+  globalThis.document = new FakeDocument();
+  const statuses = [];
+  const calls = [];
+  const startDownload = overrides.startDownload || (async (payload) => {
+    calls.push(payload);
+    return { ok: true, jobId: 'job-1', filename: 'Videos/example.mp4', queued: false };
+  });
+
+  const panel = createExportPanel({
+    item: overrides.item ?? {
+      kind: 'direct',
+      url: 'https://cdn.example.com/media/clip.mp4',
+      pageUrl: 'https://www.example.com/watch?v=1',
+      ext: 'mp4',
+      qualityLabel: '720p'
+    },
+    title: overrides.title ?? 'Sample Video',
+    tabId: overrides.tabId ?? 42,
+    settings: overrides.settings ?? {
+      filenameTemplate: '',
+      organizeBy: 'none',
+      maxHeight: 1080,
+      audioLanguage: '',
+      outputFormat: 'mp4',
+      subfolder: ''
+    },
+    companion: overrides.companion ?? {
+      connected: true,
+      supportsAudioExport: true,
+      supportsTrim: true
+    },
+    startDownload,
+    setStatus: (msg) => statuses.push(msg)
+  });
+
+  const filenameInput = findByAriaLabel(panel, 'custom filename');
+  const formatSelect = findByAriaLabel(panel, 'export format');
+  const audioLangInput = findByAriaLabel(panel, 'audio language override');
+  const startInput = findByAriaLabel(panel, 'clip start time');
+  const endInput = findByAriaLabel(panel, 'clip end time');
+  const modeSelect = findByAriaLabel(panel, 'clip cut mode');
+  const submitBtn = findAll(panel, (el) => el.tagName === 'BUTTON')[0];
+  const notes = findAll(panel, (el) => el.classList.contains('variant-note'));
+  const previewNote = notes[0];
+
+  return {
+    panel,
+    filenameInput,
+    formatSelect,
+    audioLangInput,
+    startInput,
+    endInput,
+    modeSelect,
+    submitBtn,
+    notes,
+    previewNote,
+    statuses,
+    calls
+  };
+}
+
+async function flush() {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+test('direct panel uses existing classes, live preview, rename payload, and omits exportOptions', async () => {
+  const ctx = setupPanel({
+    settings: {
+      filenameTemplate: '',
+      organizeBy: 'site',
+      maxHeight: 1080,
+      audioLanguage: '',
+      outputFormat: 'mp4',
+      subfolder: 'Saved'
+    }
+  });
+
+  assert.ok(ctx.panel.classList.contains('variant-controls'));
+  assert.ok(ctx.filenameInput.classList.contains('field-control'));
+  assert.ok(ctx.submitBtn.classList.contains('btn'));
+  assert.ok(ctx.submitBtn.classList.contains('btn-sm'));
+  assert.ok(ctx.submitBtn.classList.contains('btn-primary'));
+  assert.ok(ctx.previewNote.classList.contains('variant-note'));
+  assert.equal(ctx.audioLangInput, null);
+
+  assert.equal(ctx.previewNote.textContent, 'Save as: Saved/www.example.com/Sample Video.mp4');
+
+  const allNoteText = ctx.notes.map((n) => n.textContent).join(' ');
+  assert.match(allNoteText, /full source/i);
+  assert.match(allNoteText, /keyframes/i);
+  assert.match(allNoteText, /subtitles/i);
+
+  ctx.filenameInput.setValue('My Custom Name');
+  assert.equal(ctx.previewNote.textContent, 'Save as: Saved/www.example.com/My Custom Name.mp4');
+  assert.equal(ctx.submitBtn.disabled, false);
+
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+
+  assert.equal(ctx.calls.length, 1);
+  assert.deepEqual(ctx.calls[0], {
+    type: 'START_DIRECT_DOWNLOAD',
+    tabId: 42,
+    title: 'Sample Video',
+    url: 'https://cdn.example.com/media/clip.mp4',
+    ext: 'mp4',
+    filenameOverride: 'My Custom Name'
+  });
+  assert.equal('exportOptions' in ctx.calls[0], false);
+  assert.equal(ctx.statuses.at(-1), 'Downloading Videos/example.mp4');
+});
+
+test('invalid filename stems disable submit and display validation error', () => {
+  const ctx = setupPanel();
+
+  for (const bad of ['folder/name', 'folder\\name', 'CON', 'trailing.', 'a'.repeat(101)]) {
+    ctx.filenameInput.setValue(bad);
+    assert.equal(ctx.submitBtn.disabled, true, `expected disabled for ${bad}`);
+    assert.match(ctx.previewNote.textContent, /100 characters|path|reserved/i);
+  }
+
+  ctx.filenameInput.setValue('Safe Name');
+  assert.equal(ctx.submitBtn.disabled, false);
+  assert.match(ctx.previewNote.textContent, /^Save as:/);
+});
+
+test('audio-only MP3/M4A updates preview extension, type folder, and payload', async () => {
+  const ctx = setupPanel({
+    settings: {
+      filenameTemplate: '{title}-{type}',
+      organizeBy: 'type',
+      maxHeight: 1080,
+      audioLanguage: '',
+      outputFormat: 'mp4',
+      subfolder: ''
+    }
+  });
+
+  ctx.formatSelect.setValue('mp3', 'change');
+  assert.equal(ctx.previewNote.textContent, 'Save as: Audio/Sample Video-Audio.mp3');
+  assert.equal(ctx.submitBtn.textContent, 'Export Audio');
+
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+
+  assert.deepEqual(ctx.calls[0].exportOptions, { audioFormat: 'mp3', trim: null });
+  assert.equal('subtitleMode' in ctx.calls[0], false);
+
+  ctx.formatSelect.setValue('m4a', 'change');
+  assert.equal(ctx.previewNote.textContent, 'Save as: Audio/Sample Video-Audio.m4a');
+
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+
+  assert.deepEqual(ctx.calls[1].exportOptions, { audioFormat: 'm4a', trim: null });
+});
+
+test('clip trim supports seconds, MM:SS, HH:MM:SS, fast/precise, and audio+trim combo', async () => {
+  const ctx = setupPanel({
+    settings: {
+      filenameTemplate: '',
+      organizeBy: 'type',
+      maxHeight: 1080,
+      audioLanguage: '',
+      outputFormat: 'mp4',
+      subfolder: ''
+    }
+  });
+
+  assert.equal(ctx.modeSelect.disabled, true);
+
+  ctx.startInput.setValue('1:30');
+  ctx.endInput.setValue('0:02:05.5');
+  assert.equal(ctx.modeSelect.disabled, false);
+  ctx.modeSelect.setValue('precise', 'change');
+
+  assert.equal(ctx.previewNote.textContent, 'Save as: Clips/Sample Video [90-125.5s].mp4');
+  assert.equal(ctx.submitBtn.textContent, 'Export Clip');
+
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+
+  assert.deepEqual(ctx.calls[0].exportOptions, {
+    audioFormat: null,
+    trim: { start: 90, end: 125.5, mode: 'precise' }
+  });
+
+  ctx.formatSelect.setValue('mp3', 'change');
+  ctx.startInput.setValue('0');
+  ctx.endInput.setValue('45');
+  ctx.modeSelect.setValue('fast', 'change');
+
+  assert.equal(ctx.submitBtn.textContent, 'Export Audio Clip');
+  assert.equal(ctx.previewNote.textContent, 'Save as: Audio/Sample Video [0-45s].mp3');
+
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+
+  assert.deepEqual(ctx.calls[1].exportOptions, {
+    audioFormat: 'mp3',
+    trim: { start: 0, end: 45, mode: 'fast' }
+  });
+});
+
+test('invalid clip ranges disable submit with clear messages', () => {
+  const ctx = setupPanel();
+
+  ctx.startInput.setValue('10');
+  assert.equal(ctx.submitBtn.disabled, true);
+  assert.match(ctx.previewNote.textContent, /both clip start and end/i);
+
+  ctx.endInput.setValue('10');
+  assert.equal(ctx.submitBtn.disabled, true);
+  assert.match(ctx.previewNote.textContent, /after start/i);
+
+  ctx.endInput.setValue('5');
+  assert.equal(ctx.submitBtn.disabled, true);
+  assert.match(ctx.previewNote.textContent, /after start/i);
+
+  ctx.startInput.setValue('-1');
+  ctx.endInput.setValue('10');
+  assert.equal(ctx.submitBtn.disabled, true);
+  assert.match(ctx.previewNote.textContent, /seconds, MM:SS, or HH:MM:SS/i);
+
+  ctx.startInput.setValue('1:60');
+  ctx.endInput.setValue('2:00');
+  assert.equal(ctx.submitBtn.disabled, true);
+
+  ctx.startInput.setValue('0');
+  ctx.endInput.setValue('604801');
+  assert.equal(ctx.submitBtn.disabled, true);
+  assert.match(ctx.previewNote.textContent, /604800/);
+
+  ctx.endInput.setValue('604800');
+  assert.equal(ctx.submitBtn.disabled, false);
+});
+
+test('companion capability gating disables unsupported processing but keeps rename working', async () => {
+  const disconnected = setupPanel({
+    companion: { connected: false, supportsAudioExport: true, supportsTrim: true }
+  });
+  assert.equal(disconnected.formatSelect.disabled, true);
+  assert.equal(disconnected.startInput.disabled, true);
+  assert.equal(disconnected.endInput.disabled, true);
+  assert.equal(disconnected.modeSelect.disabled, true);
+  assert.equal(disconnected.filenameInput.disabled, false);
+
+  disconnected.filenameInput.setValue('Renamed Offline');
+  disconnected.formatSelect.value = 'mp3';
+  disconnected.startInput.value = '10';
+  disconnected.endInput.value = '20';
+  disconnected.formatSelect.dispatch('change');
+
+  assert.equal(disconnected.submitBtn.disabled, false);
+  await Promise.all(disconnected.submitBtn.click());
+  await flush();
+  assert.equal(disconnected.calls[0].filenameOverride, 'Renamed Offline');
+  assert.equal('exportOptions' in disconnected.calls[0], false);
+
+  const audioOnly = setupPanel({
+    companion: { connected: true, supportsAudioExport: true, supportsTrim: false }
+  });
+  assert.equal(audioOnly.formatSelect.disabled, false);
+  assert.equal(audioOnly.startInput.disabled, true);
+  assert.equal(audioOnly.endInput.disabled, true);
+
+  const trimOnly = setupPanel({
+    companion: { connected: true, supportsAudioExport: false, supportsTrim: true }
+  });
+  assert.equal(trimOnly.formatSelect.disabled, true);
+  assert.equal(trimOnly.startInput.disabled, false);
+  assert.equal(trimOnly.endInput.disabled, false);
+});
+
+test('HLS and DASH support audioLanguage override, MKV preview, and correct payload shapes', async () => {
+  const hls = setupPanel({
+    item: {
+      kind: 'hls',
+      url: 'https://cdn.example.com/live/master.m3u8',
+      pageUrl: 'https://stream.example.org/show',
+      audioUrl: 'https://cdn.example.com/live/audio.m3u8'
+    },
+    settings: {
+      filenameTemplate: '{title}-{language}',
+      organizeBy: 'none',
+      maxHeight: 1080,
+      audioLanguage: 'en',
+      outputFormat: 'mkv',
+      subfolder: ''
+    }
+  });
+
+  assert.ok(hls.audioLangInput);
+  assert.equal(hls.previewNote.textContent, 'Save as (estimate): Sample Video-en.mkv');
+
+  await Promise.all(hls.submitBtn.click());
+  await flush();
+  assert.deepEqual(hls.calls[0], {
+    type: 'START_HLS_DOWNLOAD',
+    tabId: 42,
+    title: 'Sample Video',
+    url: 'https://cdn.example.com/live/master.m3u8',
+    audioUrl: 'https://cdn.example.com/live/audio.m3u8'
+  });
+
+  hls.audioLangInput.setValue('bad lang!');
+  assert.equal(hls.submitBtn.disabled, true);
+  assert.match(hls.previewNote.textContent, /BCP47/i);
+
+  hls.audioLangInput.setValue('ja');
+  assert.equal(hls.submitBtn.disabled, false);
+  assert.equal(hls.previewNote.textContent, 'Save as (estimate): Sample Video-ja.mkv');
+
+  await Promise.all(hls.submitBtn.click());
+  await flush();
+  assert.equal(hls.calls[1].audioLanguage, 'ja');
+
+  const dash = setupPanel({
+    item: {
+      kind: 'dash',
+      url: 'https://cdn.example.com/dash/manifest.mpd',
+      pageUrl: 'https://stream.example.org/movie'
+    },
+    settings: {
+      filenameTemplate: '',
+      organizeBy: 'none',
+      maxHeight: 720,
+      audioLanguage: '',
+      outputFormat: 'mkv',
+      subfolder: ''
+    },
+    companion: { connected: false, supportsAudioExport: false, supportsTrim: false }
+  });
+
+  assert.equal(dash.previewNote.textContent, 'Save as (estimate): Sample Video (Up to 720p).mp4');
+  dash.audioLangInput.setValue('es-419');
+  await Promise.all(dash.submitBtn.click());
+  await flush();
+  assert.deepEqual(dash.calls[0], {
+    type: 'START_DASH_DOWNLOAD',
+    tabId: 42,
+    title: 'Sample Video',
+    url: 'https://cdn.example.com/dash/manifest.mpd',
+    audioLanguage: 'es-419'
+  });
+});
+
+test('direct preview honors outputFormat on trim, {quality} template only, Default language, and item.referer', () => {
+  const directTrim = setupPanel({
+    item: {
+      kind: 'direct',
+      url: 'https://cdn.example.net/clip.webm',
+      referer: 'https://media.example.tv/watch/99',
+      ext: 'webm',
+      qualityLabel: '1080p'
+    },
+    settings: {
+      filenameTemplate: '{site}-{title}-{language}',
+      organizeBy: 'none',
+      maxHeight: 1080,
+      audioLanguage: 'ja',
+      outputFormat: 'mkv',
+      subfolder: ''
+    }
+  });
+
+  // Unprocessed direct keeps original ext and shows Default language (not ja preference)
+  assert.equal(directTrim.previewNote.textContent, 'Save as: media.example.tv-Sample Video-Default.webm');
+
+  // Trimmed direct uses settings.outputFormat (mkv when connected)
+  directTrim.startInput.setValue('5');
+  directTrim.endInput.setValue('15');
+  assert.equal(directTrim.previewNote.textContent, 'Save as: media.example.tv-Sample Video-Default [5-15s].mkv');
+
+  // Direct with {quality} in template uses known quality; marks estimate if unknown
+  const withQuality = setupPanel({
+    item: {
+      kind: 'direct',
+      url: 'https://cdn.example.net/clip.mp4',
+      ext: 'mp4',
+      qualityLabel: '720p'
+    },
+    settings: {
+      filenameTemplate: '{title} ({quality})',
+      organizeBy: 'none',
+      maxHeight: 1080,
+      audioLanguage: '',
+      outputFormat: 'mp4',
+      subfolder: ''
+    }
+  });
+  assert.equal(withQuality.previewNote.textContent, 'Save as: Sample Video (720p).mp4');
+
+  const withUnknownQuality = setupPanel({
+    item: {
+      kind: 'direct',
+      url: 'https://cdn.example.net/clip.mp4',
+      ext: 'mp4'
+    },
+    settings: {
+      filenameTemplate: '{title} ({quality})',
+      organizeBy: 'none',
+      maxHeight: 1080,
+      audioLanguage: '',
+      outputFormat: 'mp4',
+      subfolder: ''
+    }
+  });
+  assert.equal(withUnknownQuality.previewNote.textContent, 'Save as (estimate): Sample Video (Original).mp4');
+});
+
+test('submit handles queued result, error result, thrown error, and double-click guard', async () => {
+  let resolveCall;
+  let invocations = 0;
+  const ctx = setupPanel({
+    startDownload: () => {
+      invocations += 1;
+      return new Promise((resolve) => {
+        resolveCall = resolve;
+      });
+    }
+  });
+
+  ctx.submitBtn.click();
+  assert.equal(ctx.submitBtn.disabled, true);
+  assert.equal(ctx.submitBtn.textContent, 'Starting…');
+  ctx.submitBtn.click();
+  assert.equal(invocations, 1);
+
+  resolveCall({ ok: true, jobId: 'q1', filename: 'queued-file.mp4', queued: true });
+  await flush();
+  assert.equal(ctx.statuses.at(-1), 'Queued queued-file.mp4');
+  assert.equal(ctx.submitBtn.disabled, false);
+
+  const errCtx = setupPanel({
+    startDownload: async () => ({ ok: false, error: 'Disk full' })
+  });
+  await Promise.all(errCtx.submitBtn.click());
+  await flush();
+  assert.equal(errCtx.statuses.at(-1), 'Disk full');
+
+  const throwCtx = setupPanel({
+    startDownload: async () => {
+      throw new Error('Bridge offline');
+    }
+  });
+  await Promise.all(throwCtx.submitBtn.click());
+  await flush();
+  assert.equal(throwCtx.statuses.at(-1), 'Bridge offline');
+});

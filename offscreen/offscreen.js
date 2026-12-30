@@ -2,11 +2,26 @@ import { parseM3u8 } from '../background/media-utils.js';
 import { parseMpd } from '../background/dash-utils.js';
 import { transmuxTsToMp4 } from './ts-to-mp4.js';
 import { defragmentFmp4ToMp4, isNonFragmentedMp4 } from './fmp4-to-mp4.js';
+import {
+  createAbortError,
+  createJobRegistry,
+  downloadOrderedSegments,
+  fetchWithRetry,
+  isAbortError,
+  normalizeOutputFormat,
+  resolveCompanionTarget,
+  validateDirectHttpUrl,
+  validateDirectMediaResponse,
+  validateExportOptions,
+  withExtension
+} from './transfer.js';
 
-const activeJobs = new Map();
+const jobRegistry = createJobRegistry();
 const activeBlobUrls = new Map();
+const activeSubtitleBlobUrls = new Map();
 
 const MAX_COMPANION_CHUNK_BYTES = 384 * 1024; // 384 KB raw (~512 KB base64, well below 1 MB native msg limit)
+const MAX_SUBTITLE_BLOB_BYTES = 8 * 1024 * 1024; // 8 MiB UTF-8
 const FETCH_CONCURRENCY = 4;
 const MAX_BUFFERED_SEGMENTS = 8;
 
@@ -46,55 +61,27 @@ function uint8ToBase64(bytes) {
 }
 
 /**
- * Split a baseFilename (possibly containing subfolder/file.ext) into clean companion filename + subfolder.
- * @param {string} baseFilename
- * @param {string} [explicitSubfolder]
- * @returns {{ filename: string, subfolder: string }}
- */
-function resolveCompanionTarget(baseFilename, explicitSubfolder = '') {
-  const normalized = String(baseFilename || 'video.mp4').replace(/\\/g, '/');
-  const slashIdx = normalized.lastIndexOf('/');
-  const derivedFolder = slashIdx >= 0 ? normalized.slice(0, slashIdx) : '';
-  const rawLeaf = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
-  const stripped = rawLeaf.replace(/\.(mp4|ts|m4s|m4a|webm|mpd)$/i, '').trim() || 'video';
-  const filename = `${stripped}.mp4`;
-  const subfolder = (typeof explicitSubfolder === 'string' && explicitSubfolder.trim())
-    ? explicitSubfolder.trim()
-    : derivedFolder;
-  return { filename, subfolder };
-}
-
-/**
- * Ensure final filename for browser downloads always ends with the desired extension.
- * @param {string} baseFilename
- * @param {string} ext
- * @returns {string}
- */
-function withExtension(baseFilename, ext = 'mp4') {
-  const cleanExt = String(ext || 'mp4').replace(/^\./, '').toLowerCase() || 'mp4';
-  const stripped = String(baseFilename || 'video').replace(/\.(mp4|ts|m4s|m4a|webm|mpd)$/i, '');
-  return `${stripped}.${cleanExt}`;
-}
-
-/**
- * Fetch an ArrayBuffer with abort support, cookies, and optional HTTP byte-range support.
+ * Fetch an ArrayBuffer with bounded retry, abort/pause support, cookies, and optional HTTP byte-range support.
  * @param {string} url
  * @param {AbortSignal} signal
  * @param {{ offset: number, length: number } | null} [byteRange]
+ * @param {object | null} [pauseGate]
  * @returns {Promise<ArrayBuffer>}
  */
-async function fetchBuffer(url, signal, byteRange = null) {
+async function fetchBuffer(url, signal, byteRange = null, pauseGate = null) {
   const headers = {};
   if (byteRange && Number.isFinite(byteRange.offset) && Number.isFinite(byteRange.length) && byteRange.length > 0) {
     const end = byteRange.offset + byteRange.length - 1;
     headers.Range = `bytes=${byteRange.offset}-${end}`;
   }
 
-  const res = await fetch(url, { credentials: 'include', headers, signal });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} while downloading segment`);
-  }
-  const buf = await res.arrayBuffer();
+  const { res, data: buf } = await fetchWithRetry(url, {
+    init: { credentials: 'include', headers },
+    signal,
+    pauseGate,
+    readBody: (response) => response.arrayBuffer(),
+    makeHttpError: (status) => `HTTP ${status} while downloading segment`
+  });
 
   // If the origin ignored the Range header and returned the full 200 resource, slice the requested byte range
   if (
@@ -117,14 +104,17 @@ async function fetchBuffer(url, signal, byteRange = null) {
  *
  * @param {string} url
  * @param {AbortSignal} signal
+ * @param {object | null} [pauseGate]
  * @returns {Promise<{ playlist: object, masterAudioUri: string|null }>}
  */
-async function resolveMediaPlaylist(url, signal) {
-  const res = await fetch(url, { credentials: 'include', signal });
-  if (!res.ok) {
-    throw new Error(`Could not load stream playlist (HTTP ${res.status})`);
-  }
-  const text = await res.text();
+async function resolveMediaPlaylist(url, signal, pauseGate = null) {
+  const { res, data: text } = await fetchWithRetry(url, {
+    init: { credentials: 'include' },
+    signal,
+    pauseGate,
+    readBody: (response) => response.text(),
+    makeHttpError: (status) => `Could not load stream playlist (HTTP ${status})`
+  });
   const parsed = parseM3u8(text, res.url || url);
 
   if (parsed.type === 'master') {
@@ -133,11 +123,13 @@ async function resolveMediaPlaylist(url, signal) {
     }
     const best = parsed.variants[0];
     const masterAudioUri = best.audioUri || null;
-    const subRes = await fetch(best.url, { credentials: 'include', signal });
-    if (!subRes.ok) {
-      throw new Error(`Could not load quality stream (HTTP ${subRes.status})`);
-    }
-    const subText = await subRes.text();
+    const { res: subRes, data: subText } = await fetchWithRetry(best.url, {
+      init: { credentials: 'include' },
+      signal,
+      pauseGate,
+      readBody: (response) => response.text(),
+      makeHttpError: (status) => `Could not load quality stream (HTTP ${status})`
+    });
     const subParsed = parseM3u8(subText, subRes.url || best.url);
     if (subParsed.type !== 'media') {
       throw new Error('Nested playlist did not contain video segments.');
@@ -164,11 +156,23 @@ function initSegmentKey(initSeg) {
 /**
  * Send a buffer to the Native Companion via Service Worker in <= 384 KB chunks, awaiting acks for backpressure.
  */
-async function streamBufferToCompanion({ jobId, track, partIndex, buffer, seqState, signal }) {
+async function streamBufferToCompanion({
+  jobId,
+  track,
+  partIndex,
+  buffer,
+  seqState,
+  signal,
+  pauseGate = null,
+  onChunkSent = null
+}) {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   for (let offset = 0; offset < bytes.byteLength; offset += MAX_COMPANION_CHUNK_BYTES) {
+    if (pauseGate) {
+      await pauseGate.waitIfPaused(signal);
+    }
     if (signal.aborted) {
-      throw new DOMException('Cancelled', 'AbortError');
+      throw createAbortError();
     }
     const slice = bytes.subarray(offset, Math.min(offset + MAX_COMPANION_CHUNK_BYTES, bytes.byteLength));
     const seq = seqState.next++;
@@ -181,147 +185,101 @@ async function streamBufferToCompanion({ jobId, track, partIndex, buffer, seqSta
       dataBase64: uint8ToBase64(slice)
     });
     if (!res?.ok) {
+      if (signal.aborted) {
+        throw createAbortError();
+      }
       throw new Error(res?.error || 'Native Companion rejected media chunk.');
+    }
+    if (onChunkSent) {
+      onChunkSent(slice.byteLength);
     }
   }
 }
 
+function buildCompanionNote(normalizedFormat, parsedExport, verb = 'Remuxing') {
+  if (parsedExport.audioFormat) {
+    const fmt = parsedExport.audioFormat.toUpperCase();
+    return parsedExport.trim
+      ? `Trimming and extracting ${fmt} audio with FFmpeg...`
+      : `Extracting ${fmt} audio with FFmpeg...`;
+  }
+  const targetLabel = normalizedFormat === 'mkv' ? 'MKV' : 'faststart MP4';
+  if (parsedExport.trim) {
+    return `Trimming and saving ${targetLabel} with FFmpeg...`;
+  }
+  return `${verb} into ${targetLabel} with FFmpeg...`;
+}
+
 /**
  * Download and decrypt an HLS playlist's segments with concurrency + ordered consumption.
- * Calls `onSegmentReady({ index, partIndex, initSegment, data })` in strict segment index order.
+ * Calls `onSegmentReady({ index, partIndex, initKey, initBuffer, data })` in strict segment index order.
  */
 async function downloadPlaylistOrdered({
   playlist,
   signal,
+  pauseGate = null,
   initCache,
   keyCache,
   onSegmentFetched,
   onSegmentReady
 }) {
   const segments = playlist.segments;
-  const total = segments.length;
-  if (total === 0) return;
+  if (segments.length === 0) return;
 
-  const getAesCryptoKey = async (keyUri) => {
+  const getAesCryptoKey = async (keyUri, segSignal) => {
     if (keyCache.has(keyUri)) return keyCache.get(keyUri);
     const promise = (async () => {
-      const rawKey = await fetchBuffer(keyUri, signal);
+      const rawKey = await fetchBuffer(keyUri, segSignal, null, pauseGate);
       return crypto.subtle.importKey('raw', rawKey, { name: 'AES-CBC' }, false, ['decrypt']);
     })();
+    promise.catch(() => {
+      if (keyCache.get(keyUri) === promise) keyCache.delete(keyUri);
+    });
     keyCache.set(keyUri, promise);
     return promise;
   };
 
-  const getInitBuffer = async (initDesc) => {
+  const getInitBuffer = async (initDesc, segSignal) => {
     const key = initSegmentKey(initDesc);
     if (!key) return null;
     if (initCache.has(key)) return initCache.get(key);
-    const promise = fetchBuffer(initDesc.uri, signal, initDesc.byteRange || null);
+    const promise = fetchBuffer(initDesc.uri, segSignal, initDesc.byteRange || null, pauseGate);
+    promise.catch(() => {
+      if (initCache.get(key) === promise) initCache.delete(key);
+    });
     initCache.set(key, promise);
     return promise;
   };
 
-  const readyBuffer = new Map();
-  let nextFetchIdx = 0;
-  let nextConsumeIdx = 0;
-  let workerError = null;
-  let notifyConsumer = null;
-  let notifyWorkers = null;
+  await downloadOrderedSegments({
+    items: segments,
+    signal,
+    pauseGate,
+    concurrency: FETCH_CONCURRENCY,
+    maxBuffered: MAX_BUFFERED_SEGMENTS,
+    fetchItem: async (seg, idx, segSignal) => {
+      let data = await fetchBuffer(seg.uri, segSignal, seg.byteRange || null, pauseGate);
 
-  const wakeConsumer = () => {
-    if (notifyConsumer) {
-      const fn = notifyConsumer;
-      notifyConsumer = null;
-      fn();
-    }
-  };
-
-  const wakeWorkers = () => {
-    if (notifyWorkers) {
-      const fn = notifyWorkers;
-      notifyWorkers = null;
-      fn();
-    }
-  };
-
-  const worker = async () => {
-    while (!signal.aborted && !workerError) {
-      // Backpressure: pause fetching if sliding window is full
-      while (readyBuffer.size >= MAX_BUFFERED_SEGMENTS && !signal.aborted && !workerError) {
-        await new Promise((resolve) => {
-          notifyWorkers = resolve;
-          setTimeout(resolve, 40);
-        });
-      }
-      if (signal.aborted || workerError) return;
-
-      const idx = nextFetchIdx++;
-      if (idx >= total) return;
-
-      const seg = segments[idx];
-      try {
-        let data = await fetchBuffer(seg.uri, signal, seg.byteRange || null);
-
-        if (seg.key && seg.key.method === 'AES-128') {
-          const cryptoKey = await getAesCryptoKey(seg.key.uri);
-          const iv = buildAesIv(seg.key.iv, seg.sequence);
-          data = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, cryptoKey, data);
-        }
-
-        const initDesc = seg.initSegment || (playlist.initSegmentUri ? { uri: playlist.initSegmentUri, byteRange: null } : null);
-        const initBuffer = initDesc ? await getInitBuffer(initDesc) : null;
-
-        readyBuffer.set(idx, {
-          index: idx,
-          partIndex: Number.isInteger(seg.partIndex) ? seg.partIndex : 0,
-          initKey: initSegmentKey(initDesc),
-          initBuffer,
-          data
-        });
-
-        onSegmentFetched(data.byteLength);
-        wakeConsumer();
-      } catch (err) {
-        workerError = err;
-        wakeConsumer();
-        wakeWorkers();
-        return;
-      }
-    }
-  };
-
-  const consumer = async () => {
-    while (nextConsumeIdx < total) {
-      if (signal.aborted) {
-        throw new DOMException('Cancelled', 'AbortError');
-      }
-      if (workerError) {
-        throw workerError;
-      }
-      if (!readyBuffer.has(nextConsumeIdx)) {
-        await new Promise((resolve) => {
-          notifyConsumer = resolve;
-          setTimeout(resolve, 40);
-        });
-        continue;
+      if (seg.key && seg.key.method === 'AES-128') {
+        const cryptoKey = await getAesCryptoKey(seg.key.uri, segSignal);
+        const iv = buildAesIv(seg.key.iv, seg.sequence);
+        data = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, cryptoKey, data);
       }
 
-      const item = readyBuffer.get(nextConsumeIdx);
-      readyBuffer.delete(nextConsumeIdx);
-      nextConsumeIdx++;
-      wakeWorkers();
+      const initDesc = seg.initSegment || (playlist.initSegmentUri ? { uri: playlist.initSegmentUri, byteRange: null } : null);
+      const initBuffer = initDesc ? await getInitBuffer(initDesc, segSignal) : null;
 
-      await onSegmentReady(item);
-    }
-  };
-
-  const workersPromise = Promise.all(
-    Array.from({ length: Math.min(FETCH_CONCURRENCY, total) }, () => worker())
-  );
-
-  await Promise.all([workersPromise, consumer()]);
-  if (workerError) throw workerError;
-  if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+      return {
+        index: idx,
+        partIndex: Number.isInteger(seg.partIndex) ? seg.partIndex : 0,
+        initKey: initSegmentKey(initDesc),
+        initBuffer,
+        data
+      };
+    },
+    onItemFetched: (item) => onSegmentFetched(item.data.byteLength),
+    onItemReady: onSegmentReady
+  });
 }
 
 /**
@@ -330,98 +288,38 @@ async function downloadPlaylistOrdered({
 async function downloadDashTrackOrdered({
   track,
   signal,
+  pauseGate = null,
   onSegmentFetched,
   onSegmentReady
 }) {
   if (track.initSegment && track.initSegment.uri) {
-    const initBuf = await fetchBuffer(track.initSegment.uri, signal, track.initSegment.byteRange || null);
+    const initBuf = await fetchBuffer(track.initSegment.uri, signal, track.initSegment.byteRange || null, pauseGate);
     onSegmentFetched(initBuf.byteLength, false);
+    if (pauseGate) {
+      await pauseGate.waitIfPaused(signal);
+    }
+    if (signal.aborted) {
+      throw createAbortError();
+    }
     await onSegmentReady({ isInit: true, data: initBuf });
   }
 
   const segments = track.segments || [];
-  const total = segments.length;
-  if (total === 0) return;
+  if (segments.length === 0) return;
 
-  const readyBuffer = new Map();
-  let nextFetchIdx = 0;
-  let nextConsumeIdx = 0;
-  let workerError = null;
-  let notifyConsumer = null;
-  let notifyWorkers = null;
-
-  const wakeConsumer = () => {
-    if (notifyConsumer) {
-      const fn = notifyConsumer;
-      notifyConsumer = null;
-      fn();
-    }
-  };
-
-  const wakeWorkers = () => {
-    if (notifyWorkers) {
-      const fn = notifyWorkers;
-      notifyWorkers = null;
-      fn();
-    }
-  };
-
-  const worker = async () => {
-    while (!signal.aborted && !workerError) {
-      while (readyBuffer.size >= MAX_BUFFERED_SEGMENTS && !signal.aborted && !workerError) {
-        await new Promise((resolve) => {
-          notifyWorkers = resolve;
-          setTimeout(resolve, 40);
-        });
-      }
-      if (signal.aborted || workerError) return;
-
-      const idx = nextFetchIdx++;
-      if (idx >= total) return;
-
-      const seg = segments[idx];
-      try {
-        const data = await fetchBuffer(seg.uri, signal, seg.byteRange || null);
-        readyBuffer.set(idx, { isInit: false, index: idx, data });
-        onSegmentFetched(data.byteLength, true);
-        wakeConsumer();
-      } catch (err) {
-        workerError = err;
-        wakeConsumer();
-        wakeWorkers();
-        return;
-      }
-    }
-  };
-
-  const consumer = async () => {
-    while (nextConsumeIdx < total) {
-      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
-      if (workerError) throw workerError;
-      if (!readyBuffer.has(nextConsumeIdx)) {
-        await new Promise((resolve) => {
-          notifyConsumer = resolve;
-          setTimeout(resolve, 40);
-        });
-        continue;
-      }
-
-      const item = readyBuffer.get(nextConsumeIdx);
-      readyBuffer.delete(nextConsumeIdx);
-      nextConsumeIdx++;
-      wakeWorkers();
-
-      await onSegmentReady(item);
-    }
-  };
-
-  const workersPromise = Promise.all(
-    Array.from({ length: Math.min(FETCH_CONCURRENCY, total) }, () => worker())
-  );
-
-  await Promise.all([workersPromise, consumer()]);
-  if (workerError) throw workerError;
-  if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+  await downloadOrderedSegments({
+    items: segments,
+    signal,
+    pauseGate,
+    concurrency: FETCH_CONCURRENCY,
+    maxBuffered: MAX_BUFFERED_SEGMENTS,
+    fetchItem: async (seg, idx, segSignal) => {
+      const data = await fetchBuffer(seg.uri, segSignal, seg.byteRange || null, pauseGate);
+      return { isInit: false, index: idx, data };
+    },
+    onItemFetched: (item) => onSegmentFetched(item.data.byteLength, true),
+    onItemReady: onSegmentReady
+  });
 }
 
 async function runHlsDownload({
@@ -430,10 +328,12 @@ async function runHlsDownload({
   audioUrl = null,
   baseFilename,
   useNativeCompanion = false,
-  subfolder = ''
-}) {
-  const controller = new AbortController();
-  activeJobs.set(jobId, controller);
+  subfolder = '',
+  outputFormat = 'mp4',
+  subtitle = null,
+  exportOptions = null
+}, job) {
+  const { signal } = job;
 
   const sendProgress = (patch) => {
     chrome.runtime.sendMessage({
@@ -444,14 +344,23 @@ async function runHlsDownload({
   };
 
   try {
+    const normalizedFormat = normalizeOutputFormat(outputFormat);
+    const parsedExport = validateExportOptions(exportOptions);
+    if (!useNativeCompanion && normalizedFormat === 'mkv') {
+      throw new Error('MKV output requires the Native FFmpeg Companion.');
+    }
+    if (!useNativeCompanion && parsedExport.hasProcessing) {
+      throw new Error('Requested export processing requires the Native FFmpeg Companion.');
+    }
+
     sendProgress({ status: 'preparing', progress: 0 });
 
-    const { playlist: videoPlaylist, masterAudioUri } = await resolveMediaPlaylist(url, controller.signal);
+    const { playlist: videoPlaylist, masterAudioUri } = await resolveMediaPlaylist(url, signal, job);
     const effectiveAudioUrl = audioUrl || masterAudioUri || null;
 
     let audioPlaylist = null;
     if (effectiveAudioUrl && effectiveAudioUrl !== url) {
-      const resolvedAudio = await resolveMediaPlaylist(effectiveAudioUrl, controller.signal);
+      const resolvedAudio = await resolveMediaPlaylist(effectiveAudioUrl, signal, job);
       audioPlaylist = resolvedAudio.playlist;
     }
 
@@ -459,11 +368,13 @@ async function runHlsDownload({
       throw new Error('This video uses DRM encryption and cannot be downloaded.');
     }
 
-    if (!videoPlaylist.segments.length) {
+    const hasSeparateAudio = Boolean(audioPlaylist && audioPlaylist.segments.length > 0);
+    const sendAudioOnlyTrack = Boolean(useNativeCompanion && parsedExport.audioFormat && hasSeparateAudio);
+
+    if (!sendAudioOnlyTrack && !videoPlaylist.segments.length) {
       throw new Error('No video segments were found in this stream.');
     }
 
-    const hasSeparateAudio = Boolean(audioPlaylist && audioPlaylist.segments.length > 0);
     if (!useNativeCompanion && hasSeparateAudio) {
       const canPureJsMux =
         (videoPlaylist.container === 'ts' && (audioPlaylist.container === 'ts' || audioPlaylist.container === 'aac')) ||
@@ -475,7 +386,13 @@ async function runHlsDownload({
       }
     }
 
-    const totalSegments = videoPlaylist.segments.length + (hasSeparateAudio ? audioPlaylist.segments.length : 0);
+    await job.waitIfPaused(signal);
+    job.setPhase('downloading');
+
+    const totalSegments = sendAudioOnlyTrack
+      ? audioPlaylist.segments.length
+      : (videoPlaylist.segments.length + (hasSeparateAudio ? audioPlaylist.segments.length : 0));
+    const isLive = sendAudioOnlyTrack ? audioPlaylist.isLive : videoPlaylist.isLive;
 
     let completedSegments = 0;
     let bytesDownloaded = 0;
@@ -493,7 +410,7 @@ async function runHlsDownload({
           completedSegments,
           bytesDownloaded,
           progress: Math.min(99, Math.round((completedSegments / totalSegments) * 100)),
-          isLive: videoPlaylist.isLive
+          isLive
         });
       }
     };
@@ -504,14 +421,14 @@ async function runHlsDownload({
       completedSegments: 0,
       bytesDownloaded: 0,
       progress: 0,
-      isLive: videoPlaylist.isLive
+      isLive
     });
 
     const initCache = new Map();
     const keyCache = new Map();
 
     if (useNativeCompanion) {
-      const target = resolveCompanionTarget(baseFilename, subfolder);
+      const target = resolveCompanionTarget(baseFilename, subfolder, normalizedFormat, exportOptions);
       const videoContainer = videoPlaylist.container === 'mp4' ? 'mp4' : 'ts';
       const audioContainer = hasSeparateAudio
         ? (audioPlaylist.container === 'mp4' ? 'mp4' : (audioPlaylist.container === 'aac' ? 'aac' : 'ts'))
@@ -522,6 +439,9 @@ async function runHlsDownload({
         jobId,
         filename: target.filename,
         subfolder: target.subfolder,
+        outputFormat: normalizedFormat,
+        subtitle: subtitle ?? null,
+        exportOptions: exportOptions ?? null,
         videoContainer,
         hasAudio: hasSeparateAudio,
         audioContainer
@@ -532,44 +452,50 @@ async function runHlsDownload({
 
       const seqState = { next: 0 };
 
-      // Stream video segments in order, writing each part's initSegment once at part start
-      const writtenVideoPartInit = new Set();
-      await downloadPlaylistOrdered({
-        playlist: videoPlaylist,
-        signal: controller.signal,
-        initCache,
-        keyCache,
-        onSegmentFetched: reportDownloadProgress,
-        onSegmentReady: async ({ partIndex, initKey, initBuffer, data }) => {
-          if (initBuffer && !writtenVideoPartInit.has(`${partIndex}|${initKey}`)) {
-            writtenVideoPartInit.add(`${partIndex}|${initKey}`);
-            bytesDownloaded += initBuffer.byteLength;
+      // Stream video segments unless audio-only extraction uses a separate selected audio track
+      if (!sendAudioOnlyTrack) {
+        const writtenVideoPartInit = new Set();
+        await downloadPlaylistOrdered({
+          playlist: videoPlaylist,
+          signal,
+          pauseGate: job,
+          initCache,
+          keyCache,
+          onSegmentFetched: reportDownloadProgress,
+          onSegmentReady: async ({ partIndex, initKey, initBuffer, data }) => {
+            if (initBuffer && !writtenVideoPartInit.has(`${partIndex}|${initKey}`)) {
+              writtenVideoPartInit.add(`${partIndex}|${initKey}`);
+              bytesDownloaded += initBuffer.byteLength;
+              await streamBufferToCompanion({
+                jobId,
+                track: 'video',
+                partIndex,
+                buffer: initBuffer,
+                seqState,
+                signal,
+                pauseGate: job
+              });
+            }
             await streamBufferToCompanion({
               jobId,
               track: 'video',
               partIndex,
-              buffer: initBuffer,
+              buffer: data,
               seqState,
-              signal: controller.signal
+              signal,
+              pauseGate: job
             });
           }
-          await streamBufferToCompanion({
-            jobId,
-            track: 'video',
-            partIndex,
-            buffer: data,
-            seqState,
-            signal: controller.signal
-          });
-        }
-      });
+        });
+      }
 
       // Stream separate audio playlist if present
       if (hasSeparateAudio) {
         const writtenAudioPartInit = new Set();
         await downloadPlaylistOrdered({
           playlist: audioPlaylist,
-          signal: controller.signal,
+          signal,
+          pauseGate: job,
           initCache,
           keyCache,
           onSegmentFetched: reportDownloadProgress,
@@ -583,7 +509,8 @@ async function runHlsDownload({
                 partIndex,
                 buffer: initBuffer,
                 seqState,
-                signal: controller.signal
+                signal,
+                pauseGate: job
               });
             }
             await streamBufferToCompanion({
@@ -592,11 +519,14 @@ async function runHlsDownload({
               partIndex,
               buffer: data,
               seqState,
-              signal: controller.signal
+              signal,
+              pauseGate: job
             });
           }
         });
       }
+
+      await job.enterFinalizing();
 
       sendProgress({
         status: 'remuxing',
@@ -604,7 +534,7 @@ async function runHlsDownload({
         completedSegments,
         bytesDownloaded,
         progress: 100,
-        note: 'Remuxing into faststart MP4 with FFmpeg...'
+        note: buildCompanionNote(normalizedFormat, parsedExport, 'Remuxing')
       });
 
       const finishRes = await chrome.runtime.sendMessage({
@@ -623,7 +553,8 @@ async function runHlsDownload({
     const videoPartsMap = new Map(); // partIndex -> { chunks: Uint8Array[], initWrittenKeys: Set }
     await downloadPlaylistOrdered({
       playlist: videoPlaylist,
-      signal: controller.signal,
+      signal,
+      pauseGate: job,
       initCache,
       keyCache,
       onSegmentFetched: reportDownloadProgress,
@@ -650,7 +581,8 @@ async function runHlsDownload({
       if (canPureJsAudioMux) {
         await downloadPlaylistOrdered({
           playlist: audioPlaylist,
-          signal: controller.signal,
+          signal,
+          pauseGate: job,
           initCache,
           keyCache,
           onSegmentFetched: reportDownloadProgress,
@@ -671,6 +603,8 @@ async function runHlsDownload({
         fallbackNote = 'Separate audio track requires Native FFmpeg Companion; saved video track only.';
       }
     }
+
+    await job.enterFinalizing();
 
     sendProgress({
       status: 'assembling',
@@ -748,16 +682,32 @@ async function runHlsDownload({
     const blobUrl = URL.createObjectURL(blob);
     activeBlobUrls.set(jobId, blobUrl);
 
-    chrome.runtime.sendMessage({
-      type: 'HLS_READY',
-      jobId,
-      blobUrl,
-      filename: finalFilename,
-      byteLength: blob.size,
-      note: fallbackNote
-    }).catch(() => {});
+    let readyRes;
+    try {
+      readyRes = await chrome.runtime.sendMessage({
+        type: 'HLS_READY',
+        jobId,
+        blobUrl,
+        filename: finalFilename,
+        byteLength: blob.size,
+        note: fallbackNote
+      });
+    } catch (err) {
+      URL.revokeObjectURL(blobUrl);
+      if (activeBlobUrls.get(jobId) === blobUrl) {
+        activeBlobUrls.delete(jobId);
+      }
+      throw new Error(err?.message || 'Failed to hand off download to browser.');
+    }
+    if (!readyRes?.ok) {
+      URL.revokeObjectURL(blobUrl);
+      if (activeBlobUrls.get(jobId) === blobUrl) {
+        activeBlobUrls.delete(jobId);
+      }
+      throw new Error(readyRes?.error || 'Failed to hand off download to browser.');
+    }
   } catch (err) {
-    if (err?.name === 'AbortError') {
+    if (isAbortError(err, signal)) {
       chrome.runtime.sendMessage({
         type: 'HLS_CANCELLED',
         jobId
@@ -770,7 +720,7 @@ async function runHlsDownload({
       }).catch(() => {});
     }
   } finally {
-    activeJobs.delete(jobId);
+    jobRegistry.finish(jobId, job);
   }
 }
 
@@ -781,10 +731,12 @@ async function runDashDownload({
   audioTrackId,
   baseFilename,
   useNativeCompanion = false,
-  subfolder = ''
-}) {
-  const controller = new AbortController();
-  activeJobs.set(jobId, controller);
+  subfolder = '',
+  outputFormat = 'mp4',
+  subtitle = null,
+  exportOptions = null
+}, job) {
+  const { signal } = job;
 
   const sendProgress = (patch) => {
     chrome.runtime.sendMessage({
@@ -795,13 +747,24 @@ async function runDashDownload({
   };
 
   try {
+    const normalizedFormat = normalizeOutputFormat(outputFormat);
+    const parsedExport = validateExportOptions(exportOptions);
+    if (!useNativeCompanion && normalizedFormat === 'mkv') {
+      throw new Error('MKV output requires the Native FFmpeg Companion.');
+    }
+    if (!useNativeCompanion && parsedExport.hasProcessing) {
+      throw new Error('Requested export processing requires the Native FFmpeg Companion.');
+    }
+
     sendProgress({ status: 'preparing', progress: 0 });
 
-    const res = await fetch(url, { credentials: 'include', signal: controller.signal });
-    if (!res.ok) {
-      throw new Error(`Could not load DASH manifest (HTTP ${res.status})`);
-    }
-    const xmlText = await res.text();
+    const { res, data: xmlText } = await fetchWithRetry(url, {
+      init: { credentials: 'include' },
+      signal,
+      pauseGate: job,
+      readBody: (response) => response.text(),
+      makeHttpError: (status) => `Could not load DASH manifest (HTTP ${status})`
+    });
     const parsed = parseMpd(xmlText, res.url || url);
 
     if (parsed.drmProtected) {
@@ -809,21 +772,36 @@ async function runDashDownload({
       throw new Error(`This DASH stream is DRM-protected${schemes} and cannot be downloaded.`);
     }
 
-    const videoTrack = videoTrackId
-      ? parsed.videoTracks.find((t) => t.id === videoTrackId) || parsed.videoTracks[0]
+    const hasRequestedVideoId = typeof videoTrackId === 'string'
+      ? videoTrackId.trim().length > 0
+      : (videoTrackId !== undefined && videoTrackId !== null && videoTrackId !== '');
+    const videoTrack = hasRequestedVideoId
+      ? parsed.videoTracks.find((t) => t.id === videoTrackId) || null
       : parsed.videoTracks[0];
 
-    if (!videoTrack || !videoTrack.segments.length) {
-      throw new Error('No playable video tracks were found in this DASH manifest.');
+    if (hasRequestedVideoId && !videoTrack) {
+      throw new Error(`Requested DASH video track "${videoTrackId}" is no longer available in this manifest.`);
     }
 
-    const audioTrack = parsed.audioTracks.length > 0
-      ? (audioTrackId
-          ? parsed.audioTracks.find((t) => t.id === audioTrackId) || parsed.audioTracks[0]
-          : parsed.audioTracks[0])
-      : null;
+    const hasRequestedAudioId = typeof audioTrackId === 'string'
+      ? audioTrackId.trim().length > 0
+      : (audioTrackId !== undefined && audioTrackId !== null && audioTrackId !== '');
+    let audioTrack = null;
+    if (hasRequestedAudioId) {
+      audioTrack = parsed.audioTracks.find((t) => t.id === audioTrackId) || null;
+      if (!audioTrack) {
+        throw new Error(`Requested DASH audio track "${audioTrackId}" is no longer available in this manifest.`);
+      }
+    } else if (parsed.audioTracks.length > 0) {
+      audioTrack = parsed.audioTracks[0];
+    }
 
     const hasSeparateAudio = Boolean(audioTrack && audioTrack.segments.length > 0);
+    const sendAudioOnlyTrack = Boolean(useNativeCompanion && parsedExport.audioFormat && hasSeparateAudio);
+
+    if (!sendAudioOnlyTrack && (!videoTrack || !videoTrack.segments.length)) {
+      throw new Error('No playable video tracks were found in this DASH manifest.');
+    }
 
     if (!useNativeCompanion && hasSeparateAudio) {
       const canPureJsDashMux =
@@ -835,7 +813,12 @@ async function runDashDownload({
       }
     }
 
-    const totalSegments = videoTrack.segments.length + (hasSeparateAudio ? audioTrack.segments.length : 0);
+    await job.waitIfPaused(signal);
+    job.setPhase('downloading');
+
+    const totalSegments = sendAudioOnlyTrack
+      ? audioTrack.segments.length
+      : (videoTrack.segments.length + (hasSeparateAudio ? audioTrack.segments.length : 0));
     let completedSegments = 0;
     let bytesDownloaded = 0;
     let lastReportTime = 0;
@@ -867,8 +850,8 @@ async function runDashDownload({
     });
 
     if (useNativeCompanion) {
-      const target = resolveCompanionTarget(baseFilename, subfolder);
-      const videoContainer = videoTrack.container === 'webm' ? 'webm' : 'mp4';
+      const target = resolveCompanionTarget(baseFilename, subfolder, normalizedFormat, exportOptions);
+      const videoContainer = videoTrack?.container === 'webm' ? 'webm' : 'mp4';
       const audioContainer = hasSeparateAudio
         ? (audioTrack.container === 'webm' ? 'webm' : 'm4a')
         : undefined;
@@ -878,6 +861,9 @@ async function runDashDownload({
         jobId,
         filename: target.filename,
         subfolder: target.subfolder,
+        outputFormat: normalizedFormat,
+        subtitle: subtitle ?? null,
+        exportOptions: exportOptions ?? null,
         videoContainer,
         hasAudio: hasSeparateAudio,
         audioContainer
@@ -888,26 +874,31 @@ async function runDashDownload({
 
       const seqState = { next: 0 };
 
-      await downloadDashTrackOrdered({
-        track: videoTrack,
-        signal: controller.signal,
-        onSegmentFetched,
-        onSegmentReady: async ({ data }) => {
-          await streamBufferToCompanion({
-            jobId,
-            track: 'video',
-            partIndex: 0,
-            buffer: data,
-            seqState,
-            signal: controller.signal
-          });
-        }
-      });
+      if (!sendAudioOnlyTrack) {
+        await downloadDashTrackOrdered({
+          track: videoTrack,
+          signal,
+          pauseGate: job,
+          onSegmentFetched,
+          onSegmentReady: async ({ data }) => {
+            await streamBufferToCompanion({
+              jobId,
+              track: 'video',
+              partIndex: 0,
+              buffer: data,
+              seqState,
+              signal,
+              pauseGate: job
+            });
+          }
+        });
+      }
 
       if (hasSeparateAudio) {
         await downloadDashTrackOrdered({
           track: audioTrack,
-          signal: controller.signal,
+          signal,
+          pauseGate: job,
           onSegmentFetched,
           onSegmentReady: async ({ data }) => {
             await streamBufferToCompanion({
@@ -916,11 +907,14 @@ async function runDashDownload({
               partIndex: 0,
               buffer: data,
               seqState,
-              signal: controller.signal
+              signal,
+              pauseGate: job
             });
           }
         });
       }
+
+      await job.enterFinalizing();
 
       sendProgress({
         status: 'remuxing',
@@ -928,7 +922,7 @@ async function runDashDownload({
         completedSegments,
         bytesDownloaded,
         progress: 100,
-        note: 'Muxing DASH tracks into faststart MP4 with FFmpeg...'
+        note: buildCompanionNote(normalizedFormat, parsedExport, 'Muxing DASH tracks')
       });
 
       const finishRes = await chrome.runtime.sendMessage({
@@ -946,7 +940,8 @@ async function runDashDownload({
     const buffers = [];
     await downloadDashTrackOrdered({
       track: videoTrack,
-      signal: controller.signal,
+      signal,
+      pauseGate: job,
       onSegmentFetched,
       onSegmentReady: async ({ data }) => {
         buffers.push(new Uint8Array(data));
@@ -957,13 +952,16 @@ async function runDashDownload({
     if (hasSeparateAudio) {
       await downloadDashTrackOrdered({
         track: audioTrack,
-        signal: controller.signal,
+        signal,
+        pauseGate: job,
         onSegmentFetched,
         onSegmentReady: async ({ data }) => {
           audioBuffers.push(new Uint8Array(data));
         }
       });
     }
+
+    await job.enterFinalizing();
 
     sendProgress({
       status: 'assembling',
@@ -1005,15 +1003,31 @@ async function runDashDownload({
     const blobUrl = URL.createObjectURL(blob);
     activeBlobUrls.set(jobId, blobUrl);
 
-    chrome.runtime.sendMessage({
-      type: 'HLS_READY',
-      jobId,
-      blobUrl,
-      filename: withExtension(baseFilename, ext),
-      byteLength: blob.size
-    }).catch(() => {});
+    let readyRes;
+    try {
+      readyRes = await chrome.runtime.sendMessage({
+        type: 'HLS_READY',
+        jobId,
+        blobUrl,
+        filename: withExtension(baseFilename, ext),
+        byteLength: blob.size
+      });
+    } catch (err) {
+      URL.revokeObjectURL(blobUrl);
+      if (activeBlobUrls.get(jobId) === blobUrl) {
+        activeBlobUrls.delete(jobId);
+      }
+      throw new Error(err?.message || 'Failed to hand off download to browser.');
+    }
+    if (!readyRes?.ok) {
+      URL.revokeObjectURL(blobUrl);
+      if (activeBlobUrls.get(jobId) === blobUrl) {
+        activeBlobUrls.delete(jobId);
+      }
+      throw new Error(readyRes?.error || 'Failed to hand off download to browser.');
+    }
   } catch (err) {
-    if (err?.name === 'AbortError') {
+    if (isAbortError(err, signal)) {
       chrome.runtime.sendMessage({
         type: 'HLS_CANCELLED',
         jobId
@@ -1026,29 +1040,286 @@ async function runDashDownload({
       }).catch(() => {});
     }
   } finally {
-    activeJobs.delete(jobId);
+    jobRegistry.finish(jobId, job);
+  }
+}
+
+async function runDirectDownload({
+  jobId,
+  url,
+  baseFilename,
+  useNativeCompanion = false,
+  subfolder = '',
+  outputFormat = 'mp4',
+  subtitle = null,
+  exportOptions = null
+}, job) {
+  const { signal } = job;
+
+  const sendProgress = (patch) => {
+    chrome.runtime.sendMessage({
+      type: 'HLS_PROGRESS',
+      jobId,
+      ...patch
+    }).catch(() => {});
+  };
+
+  let pendingResponseBody = null;
+
+  try {
+    const normalizedFormat = normalizeOutputFormat(outputFormat);
+    const parsedExport = validateExportOptions(exportOptions);
+    if (!useNativeCompanion) {
+      throw new Error('Direct media processing requires the Native FFmpeg Companion.');
+    }
+    validateDirectHttpUrl(url);
+
+    sendProgress({
+      status: 'preparing',
+      bytesDownloaded: 0,
+      totalBytes: null,
+      progress: 0
+    });
+
+    const { res } = await fetchWithRetry(url, {
+      init: {
+        method: 'GET',
+        credentials: 'omit',
+        redirect: 'follow'
+      },
+      signal,
+      pauseGate: job,
+      readBody: async (response) => response,
+      makeHttpError: (status) => `Could not download media file (HTTP ${status})`
+    });
+    pendingResponseBody = res.body || null;
+
+    const { expectedTotalBytes, hasContentEncoding } = validateDirectMediaResponse(res, url);
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      throw new Error('Direct media response is not readable as a stream.');
+    }
+
+    await job.waitIfPaused(signal);
+    job.setPhase('downloading');
+
+    const target = resolveCompanionTarget(baseFilename, subfolder, normalizedFormat, exportOptions);
+
+    let bytesDownloaded = 0;
+    let lastReportTime = 0;
+    let lastReportedBytes = -1;
+
+    const reportDirectProgress = (force = false) => {
+      const now = Date.now();
+      const complete = expectedTotalBytes !== null && bytesDownloaded >= expectedTotalBytes;
+      if (force || complete || now - lastReportTime >= 220) {
+        if (force && bytesDownloaded === lastReportedBytes) return;
+        lastReportTime = now;
+        lastReportedBytes = bytesDownloaded;
+        const progress = expectedTotalBytes !== null && expectedTotalBytes > 0
+          ? Math.min(99, Math.round((bytesDownloaded / expectedTotalBytes) * 100))
+          : 0;
+        sendProgress({
+          status: 'downloading',
+          bytesDownloaded,
+          totalBytes: expectedTotalBytes,
+          progress
+        });
+      }
+    };
+
+    reportDirectProgress(true);
+
+    const startRes = await chrome.runtime.sendMessage({
+      type: 'COMPANION_START_JOB',
+      jobId,
+      filename: target.filename,
+      subfolder: target.subfolder,
+      outputFormat: normalizedFormat,
+      subtitle: subtitle ?? null,
+      exportOptions: exportOptions ?? null,
+      videoContainer: 'direct',
+      hasAudio: false
+    });
+    if (!startRes?.ok) {
+      throw new Error(startRes?.error || 'Could not start Native FFmpeg Companion job.');
+    }
+
+    const seqState = { next: 0 };
+    const reader = res.body.getReader();
+    pendingResponseBody = null;
+    const onAbortReader = () => {
+      reader.cancel(createAbortError()).catch(() => {});
+    };
+    signal.addEventListener('abort', onAbortReader, { once: true });
+    try {
+      while (true) {
+        await job.waitIfPaused(signal);
+        if (signal.aborted) {
+          throw createAbortError();
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+
+        if (expectedTotalBytes !== null && !hasContentEncoding && (bytesDownloaded + value.byteLength) > expectedTotalBytes) {
+          throw new Error(`Incomplete or inconsistent media response: received more than ${expectedTotalBytes} bytes.`);
+        }
+
+        await streamBufferToCompanion({
+          jobId,
+          track: 'video',
+          partIndex: 0,
+          buffer: value,
+          seqState,
+          signal,
+          pauseGate: job,
+          onChunkSent: (sentBytes) => {
+            bytesDownloaded += sentBytes;
+            reportDirectProgress(false);
+          }
+        });
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbortReader);
+      await reader.cancel().catch(() => {});
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore lock release errors
+      }
+    }
+
+    if (signal.aborted) {
+      throw createAbortError();
+    }
+    if (bytesDownloaded === 0) {
+      throw new Error('Incomplete or empty media response (0 bytes received).');
+    }
+    if (expectedTotalBytes !== null && !hasContentEncoding && bytesDownloaded !== expectedTotalBytes) {
+      throw new Error(`Incomplete media response: received ${bytesDownloaded} of ${expectedTotalBytes} bytes.`);
+    }
+
+    reportDirectProgress(true);
+
+    await job.enterFinalizing();
+
+    sendProgress({
+      status: 'remuxing',
+      bytesDownloaded,
+      totalBytes: expectedTotalBytes ?? bytesDownloaded,
+      progress: 100,
+      note: buildCompanionNote(normalizedFormat, parsedExport, 'Remuxing')
+    });
+
+    const finishRes = await chrome.runtime.sendMessage({
+      type: 'COMPANION_FINISH_JOB',
+      jobId
+    });
+    if (!finishRes?.ok) {
+      throw new Error(finishRes?.error || 'Native FFmpeg Companion failed to finish processing media.');
+    }
+  } catch (err) {
+    if (isAbortError(err, signal)) {
+      chrome.runtime.sendMessage({
+        type: 'HLS_CANCELLED',
+        jobId
+      }).catch(() => {});
+    } else {
+      chrome.runtime.sendMessage({
+        type: 'HLS_ERROR',
+        jobId,
+        error: err?.message || 'Failed to download direct media file.'
+      }).catch(() => {});
+    }
+  } finally {
+    if (pendingResponseBody) {
+      await pendingResponseBody.cancel().catch(() => {});
+    }
+    jobRegistry.finish(jobId, job);
   }
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'OFFSCREEN_DOWNLOAD_HLS') {
-    runHlsDownload(message);
+    const reg = jobRegistry.start(message.jobId);
+    if (!reg.ok) {
+      sendResponse(reg);
+      return false;
+    }
+    runHlsDownload(message, reg.job);
     sendResponse({ ok: true });
     return false;
   }
 
   if (message?.type === 'OFFSCREEN_DOWNLOAD_DASH') {
-    runDashDownload(message);
+    const reg = jobRegistry.start(message.jobId);
+    if (!reg.ok) {
+      sendResponse(reg);
+      return false;
+    }
+    runDashDownload(message, reg.job);
     sendResponse({ ok: true });
     return false;
   }
 
-  if (message?.type === 'OFFSCREEN_CANCEL_HLS') {
-    const controller = activeJobs.get(message.jobId);
-    if (controller) {
-      controller.abort();
+  if (message?.type === 'OFFSCREEN_DOWNLOAD_DIRECT') {
+    const reg = jobRegistry.start(message.jobId);
+    if (!reg.ok) {
+      sendResponse(reg);
+      return false;
     }
+    runDirectDownload(message, reg.job);
     sendResponse({ ok: true });
+    return false;
+  }
+
+  if (message?.type === 'OFFSCREEN_PAUSE') {
+    sendResponse(jobRegistry.pause(message.jobId));
+    return false;
+  }
+
+  if (message?.type === 'OFFSCREEN_RESUME') {
+    sendResponse(jobRegistry.resume(message.jobId));
+    return false;
+  }
+
+  if (message?.type === 'OFFSCREEN_QUERY') {
+    sendResponse(jobRegistry.query(message.jobId));
+    return false;
+  }
+
+  if (message?.type === 'OFFSCREEN_CANCEL_HLS') {
+    sendResponse(jobRegistry.cancel(message.jobId));
+    return false;
+  }
+
+  if (message?.type === 'OFFSCREEN_SUBTITLE_BLOB') {
+    const jobId = message.jobId;
+    const text = message.text;
+    if (typeof jobId !== 'string' || !jobId.trim()) {
+      sendResponse({ ok: false, error: 'Invalid jobId.' });
+      return false;
+    }
+    if (typeof text !== 'string' || !text.trim()) {
+      sendResponse({ ok: false, error: 'Subtitle text must be a non-empty string.' });
+      return false;
+    }
+    if (activeSubtitleBlobUrls.has(jobId) || activeBlobUrls.has(jobId)) {
+      sendResponse({ ok: false, error: 'A blob with this jobId is already active.' });
+      return false;
+    }
+    if (text.length > MAX_SUBTITLE_BLOB_BYTES) {
+      sendResponse({ ok: false, error: 'Subtitle text exceeds 8 MiB limit.' });
+      return false;
+    }
+    const blob = new Blob([text], { type: 'application/x-subrip;charset=utf-8' });
+    if (blob.size > MAX_SUBTITLE_BLOB_BYTES) {
+      sendResponse({ ok: false, error: 'Subtitle text exceeds 8 MiB limit.' });
+      return false;
+    }
+    const blobUrl = URL.createObjectURL(blob);
+    activeSubtitleBlobUrls.set(jobId, blobUrl);
+    sendResponse({ ok: true, blobUrl });
     return false;
   }
 
@@ -1057,7 +1328,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       URL.revokeObjectURL(message.blobUrl);
     }
     if (message.jobId) {
-      activeBlobUrls.delete(message.jobId);
+      if (!message.blobUrl || activeBlobUrls.get(message.jobId) === message.blobUrl) {
+        activeBlobUrls.delete(message.jobId);
+      }
+      if (!message.blobUrl) {
+        const subUrl = activeSubtitleBlobUrls.get(message.jobId);
+        if (subUrl) {
+          URL.revokeObjectURL(subUrl);
+          activeSubtitleBlobUrls.delete(message.jobId);
+        }
+      } else if (activeSubtitleBlobUrls.get(message.jobId) === message.blobUrl) {
+        activeSubtitleBlobUrls.delete(message.jobId);
+      }
     }
     sendResponse({ ok: true });
     return false;

@@ -783,6 +783,32 @@ function resolveVariantAudioUri(audioTracks, audioGroupId, codecs = '') {
   return preferred ? preferred.uri : null;
 }
 
+const MAX_SUBTITLE_TRACKS = 64;
+const MAX_SUBTITLE_URL_LENGTH = 4096;
+
+/**
+ * Resolve a URL against a base URL and allow only safe HTTP(S) URLs.
+ * @param {string|null|undefined} rawUrl
+ * @param {string} baseUrl
+ * @returns {string|null}
+ */
+function resolveSafeHttpUrl(rawUrl, baseUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed, baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (/[\u0000-\u001f]/.test(parsed.href) || parsed.href.length > MAX_SUBTITLE_URL_LENGTH) {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Parse an HLS .m3u8 master or media playlist.
  * @param {string} text
@@ -799,13 +825,16 @@ export function parseM3u8(text, baseUrl) {
   if (isMaster) {
     const variants = [];
     const audioTracks = [];
+    const subtitleTracks = [];
+    const seenSubtitleKeys = new Set();
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
 
       if (line.startsWith('#EXT-X-MEDIA:')) {
         const attrs = parseHlsAttributes(line.slice('#EXT-X-MEDIA:'.length));
-        if ((attrs.TYPE || '').toUpperCase() === 'AUDIO' && attrs.URI) {
+        const mediaType = (attrs.TYPE || '').toUpperCase();
+        if (mediaType === 'AUDIO' && attrs.URI) {
           audioTracks.push({
             groupId: attrs['GROUP-ID'] || '',
             name: attrs.NAME || 'Audio',
@@ -814,6 +843,36 @@ export function parseM3u8(text, baseUrl) {
             isDefault: (attrs.DEFAULT || '').toUpperCase() === 'YES',
             autoselect: (attrs.AUTOSELECT || '').toUpperCase() === 'YES'
           });
+        } else if (mediaType === 'SUBTITLES' && attrs.URI && subtitleTracks.length < MAX_SUBTITLE_TRACKS) {
+          const safeUrl = resolveSafeHttpUrl(attrs.URI, baseUrl);
+          if (safeUrl) {
+            const groupId = (attrs['GROUP-ID'] || '').trim();
+            const dedupeKey = `${groupId}\0${safeUrl}`;
+            if (!seenSubtitleKeys.has(dedupeKey)) {
+              seenSubtitleKeys.add(dedupeKey);
+              const lang = (attrs.LANGUAGE || '').trim();
+              const label = (attrs.NAME || lang || 'Subtitles').trim();
+              const idSlug = (lang || 'sub').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'sub';
+              let subExt = '';
+              try {
+                subExt = getUrlExtension(new URL(safeUrl));
+              } catch {
+                subExt = '';
+              }
+              const format = subExt === 'vtt' ? 'vtt' : (subExt === 'srt' ? 'srt' : 'hls');
+              subtitleTracks.push({
+                id: `hls_sub_${subtitleTracks.length}_${idSlug}`,
+                lang,
+                label,
+                url: safeUrl,
+                groupId,
+                format,
+                isDefault: (attrs.DEFAULT || '').toUpperCase() === 'YES',
+                autoselect: (attrs.AUTOSELECT || '').toUpperCase() === 'YES',
+                forced: (attrs.FORCED || '').toUpperCase() === 'YES'
+              });
+            }
+          }
         }
         continue;
       }
@@ -845,7 +904,8 @@ export function parseM3u8(text, baseUrl) {
           height,
           qualityLabel: height ? `${height}p` : (bandwidth ? `${Math.round(bandwidth / 1000)} kbps` : 'Stream'),
           codecs: attrs.CODECS || '',
-          audioGroupId: attrs.AUDIO || ''
+          audioGroupId: attrs.AUDIO || '',
+          subtitleGroupId: attrs.SUBTITLES || ''
         });
       }
     }
@@ -861,7 +921,8 @@ export function parseM3u8(text, baseUrl) {
     return {
       type: 'master',
       variants,
-      audioTracks
+      audioTracks,
+      subtitleTracks
     };
   }
 
@@ -1021,7 +1082,8 @@ export function parseM3u8(text, baseUrl) {
     isLive,
     drmProtected,
     totalDuration,
-    hasDiscontinuities
+    hasDiscontinuities,
+    subtitleTracks: []
   };
 }
 

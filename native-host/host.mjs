@@ -12,12 +12,14 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { exportPlan, checkResult, readExport } from './export.mjs';
 
 const execFileAsync = promisify(execFile);
 
 export const HOST_NAME = 'com.freevideodownloader.companion';
-export const HOST_VERSION = '1.0.0';
+export const HOST_VERSION = '1.1.0';
 export const MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+export const MAX_SUBTITLE_BYTES = 400 * 1024;
 
 const HOST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const VALID_JOB_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -26,11 +28,123 @@ const CONTROL_CHARS_RE = /[\u0000-\u001f]/;
 const DRIVE_LETTER_RE = /[a-zA-Z]:/;
 const INVALID_WIN_FILENAME_CHARS_RE = /[<>:"|?*]/;
 const INVALID_WIN_FILENAME_CHARS_GLOBAL_RE = /[<>:"|?*]/g;
+const SRT_TIMESTAMP_LINE_RE = /^\s*\d{1,3}:\d{2}:\d{2},\d{3}\s+-->\s+\d{1,3}:\d{2}:\d{2},\d{3}(?:\s|$)/m;
 
+const VALID_OUTPUT_FORMATS = new Set(['mp4', 'mkv']);
 const MP4_COMPATIBLE_VIDEO_CODECS = new Set(['h264', 'hevc', 'av1', 'mp4v', 'mpeg4']);
 const MP4_COMPATIBLE_AUDIO_CODECS = new Set(['aac', 'mp3', 'ac3', 'eac3', 'alac']);
-const VALID_VIDEO_CONTAINERS = new Set(['ts', 'mp4', 'webm']);
+const VALID_VIDEO_CONTAINERS = new Set(['ts', 'mp4', 'webm', 'direct']);
 const VALID_AUDIO_CONTAINERS = new Set(['ts', 'mp4', 'm4a', 'webm', 'aac']);
+
+// MP4 muxer drops 2-letter ISO-639-1 codes; normalize common tags to ISO-639-2/T 3-letter codes.
+const ISO_639_1_TO_2 = {
+  ar: 'ara', bg: 'bul', bn: 'ben', ca: 'cat', cs: 'ces', da: 'dan',
+  de: 'deu', el: 'ell', en: 'eng', es: 'spa', et: 'est', fa: 'fas',
+  fi: 'fin', fr: 'fra', he: 'heb', hi: 'hin', hr: 'hrv', hu: 'hun',
+  id: 'ind', is: 'isl', it: 'ita', ja: 'jpn', ko: 'kor', lt: 'lit',
+  lv: 'lav', mk: 'mkd', ms: 'msa', nb: 'nob', nl: 'nld', nn: 'nno',
+  no: 'nor', pl: 'pol', pt: 'por', ro: 'ron', ru: 'rus', sk: 'slk',
+  sl: 'slv', sq: 'sqi', sr: 'srp', sv: 'swe', sw: 'swa', ta: 'tam',
+  te: 'tel', th: 'tha', tl: 'tgl', tr: 'tur', uk: 'ukr', ur: 'urd',
+  vi: 'vie', zh: 'zho'
+};
+
+/**
+ * Validate and normalize the requested output container format ('mp4' or 'mkv').
+ * @param {unknown} rawFormat
+ * @returns {'mp4'|'mkv'}
+ */
+export function normalizeOutputFormat(rawFormat) {
+  if (rawFormat === undefined || rawFormat === null || rawFormat === '') {
+    return 'mp4';
+  }
+  if (typeof rawFormat !== 'string') {
+    throw new Error('Invalid outputFormat: must be "mp4" or "mkv".');
+  }
+  const normalized = rawFormat.trim().toLowerCase();
+  if (!VALID_OUTPUT_FORMATS.has(normalized)) {
+    throw new Error(`Unsupported outputFormat: only "mp4" and "mkv" are allowed.`);
+  }
+  return normalized;
+}
+
+/**
+ * Normalize a subtitle language tag into a safe 3-letter lowercase ASCII ISO-639-2 code (or 'und').
+ * @param {unknown} rawLang
+ * @returns {string}
+ */
+export function normalizeSubtitleLang(rawLang) {
+  if (rawLang === undefined || rawLang === null || rawLang === '') {
+    return 'und';
+  }
+  if (typeof rawLang !== 'string') {
+    throw new Error('Invalid subtitle.lang: must be a string.');
+  }
+  if (CONTROL_CHARS_RE.test(rawLang)) {
+    throw new Error('Invalid subtitle.lang: control characters are not allowed.');
+  }
+  const trimmed = rawLang.trim().toLowerCase();
+  if (!trimmed) {
+    return 'und';
+  }
+  if (trimmed.length > 32) {
+    throw new Error('Invalid subtitle.lang: exceeds maximum length.');
+  }
+  const primary = trimmed.split(/[-_]/)[0];
+  if (/^[a-z]{3}$/.test(primary)) {
+    return primary;
+  }
+  if (Object.prototype.hasOwnProperty.call(ISO_639_1_TO_2, primary)) {
+    return ISO_639_1_TO_2[primary];
+  }
+  return 'und';
+}
+
+/**
+ * Validate an optional subtitle payload ({ text: string, lang: string }) without leaking user content.
+ * Throws on invalid shape, non-string fields, null bytes, or payloads exceeding 400KB UTF-8.
+ * Returns { validSrt: false, warning } for empty or non-SRT text so jobs preserve video with a warning.
+ * @param {unknown} rawSubtitle
+ * @returns {null | { validSrt: true, text: string, lang: string } | { validSrt: false, lang: string, warning: string }}
+ */
+export function validateSubtitlePayload(rawSubtitle) {
+  if (rawSubtitle === undefined || rawSubtitle === null) {
+    return null;
+  }
+  if (typeof rawSubtitle !== 'object' || Array.isArray(rawSubtitle)) {
+    throw new Error('Invalid subtitle: expected null or an object with text and lang.');
+  }
+  if (typeof rawSubtitle.text !== 'string') {
+    throw new Error('Invalid subtitle.text: must be a string.');
+  }
+  if (rawSubtitle.text.includes('\0')) {
+    throw new Error('Invalid subtitle.text: null bytes are not allowed.');
+  }
+  if (Buffer.byteLength(rawSubtitle.text, 'utf8') > MAX_SUBTITLE_BYTES) {
+    throw new Error('Invalid subtitle.text: exceeds 400KB size limit.');
+  }
+  const lang = normalizeSubtitleLang(rawSubtitle.lang);
+  const normalizedText = rawSubtitle.text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  if (!normalizedText.trim()) {
+    return {
+      validSrt: false,
+      lang,
+      warning: 'Subtitle text was empty; saved video without subtitles.'
+    };
+  }
+  if (!SRT_TIMESTAMP_LINE_RE.test(normalizedText)) {
+    return {
+      validSrt: false,
+      lang,
+      warning: 'Subtitle content was not valid SRT; saved video without subtitles.'
+    };
+  }
+  return {
+    validSrt: true,
+    text: normalizedText.endsWith('\n') ? normalizedText : `${normalizedText}\n`,
+    lang
+  };
+}
 
 /**
  * Encode an object into Chrome Native Messaging 4-byte LE uint32 length-prefixed JSON bytes.
@@ -259,7 +373,7 @@ export function validateAndResolveOutput(rawFilename, rawSubfolder, downloadsDir
     throw new Error(`Invalid filename: "${trimmedFile}" is a reserved Windows device name.`);
   }
 
-  const cleanExt = String(outputFormat || 'mp4').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
+  const cleanExt = normalizeOutputFormat(outputFormat);
 
   let base = trimmedFile
     .replace(INVALID_WIN_FILENAME_CHARS_GLOBAL_RE, ' ')
@@ -267,7 +381,7 @@ export function validateAndResolveOutput(rawFilename, rawSubfolder, downloadsDir
     .trim();
 
   // Strip existing extension if matching common media extensions
-  base = base.replace(/\.(mp4|ts|m4s|m4a|webm|mkv|mov)$/i, '').trim();
+  base = base.replace(/\.(mp4|ts|m4s|m4a|mp3|webm|mkv|mov)$/i, '').trim();
   base = base.replace(/^[.\s]+|[.\s]+$/g, '');
 
   if (!base) {
@@ -378,17 +492,28 @@ export function resolveCollisionPath(targetDir, filename) {
 }
 
 /**
- * Build FFmpeg CLI arguments for faststart MP4 remuxing based on ffprobe results and container types.
+ * Build FFmpeg CLI arguments for faststart MP4 or Matroska MKV remuxing based on ffprobe results
+ * and container types, optionally embedding a switchable SRT subtitle track safely.
  *
  * @param {{
  *   videoInput: { path: string, isConcatList?: boolean, container: string, probe: { streams: any[] } },
  *   audioInput?: { path: string, isConcatList?: boolean, container: string, probe: { streams: any[] } } | null,
+ *   subtitleInput?: { path: string, lang?: string } | null,
+ *   outputFormat?: 'mp4'|'mkv',
  *   outputPath: string,
  *   forceVideoTranscode?: boolean
  * }} opts
  * @returns {{ args: string[], warnings: string[], videoCopyUsed: boolean }}
  */
-export function buildFfmpegArgs({ videoInput, audioInput = null, outputPath, forceVideoTranscode = false }) {
+export function buildFfmpegArgs({
+  videoInput,
+  audioInput = null,
+  subtitleInput = null,
+  outputFormat = 'mp4',
+  outputPath,
+  forceVideoTranscode = false
+}) {
+  const format = normalizeOutputFormat(outputFormat);
   const warnings = [];
   const args = ['-hide_banner', '-loglevel', 'error', '-y'];
 
@@ -406,6 +531,18 @@ export function buildFfmpegArgs({ videoInput, audioInput = null, outputPath, for
   appendInput(videoInput);
   if (audioInput) {
     appendInput(audioInput);
+  }
+
+  let subtitleInputIndex = -1;
+  let subtitleLang = 'und';
+  if (subtitleInput) {
+    if (typeof subtitleInput.path !== 'string' || !subtitleInput.path.trim() || CONTROL_CHARS_RE.test(subtitleInput.path)) {
+      throw new Error('Invalid subtitle input path.');
+    }
+    subtitleLang = normalizeSubtitleLang(subtitleInput.lang);
+    subtitleInputIndex = audioInput ? 2 : 1;
+    // Force SRT demuxer and restrict protocol whitelist strictly to local file access.
+    args.push('-f', 'srt', '-protocol_whitelist', 'file', '-i', subtitleInput.path);
   }
 
   const videoStreams = videoInput.probe?.streams || [];
@@ -427,12 +564,15 @@ export function buildFfmpegArgs({ videoInput, audioInput = null, outputPath, for
   } else if (!audioInput && muxedAudioStream) {
     args.push('-map', '0:a:0');
   }
+  if (subtitleInputIndex >= 0) {
+    args.push('-map', `${subtitleInputIndex}:s:0`);
+  }
 
-  // Video codec handling
+  // Video codec handling (MKV preserves original codec by default unless stream copy explicitly failed)
   let videoCopyUsed = false;
   if (videoStream) {
     const vCodec = String(videoStream.codec_name || '').toLowerCase();
-    if (!forceVideoTranscode && MP4_COMPATIBLE_VIDEO_CODECS.has(vCodec)) {
+    if (!forceVideoTranscode && (format === 'mkv' || MP4_COMPATIBLE_VIDEO_CODECS.has(vCodec))) {
       args.push('-c:v', 'copy');
       videoCopyUsed = true;
     } else {
@@ -445,12 +585,12 @@ export function buildFfmpegArgs({ videoInput, audioInput = null, outputPath, for
     }
   }
 
-  // Audio codec handling
+  // Audio codec handling (MKV preserves original audio codec)
   if (activeAudioStream) {
     const aCodec = String(activeAudioStream.codec_name || '').toLowerCase();
-    if (MP4_COMPATIBLE_AUDIO_CODECS.has(aCodec)) {
+    if (format === 'mkv' || MP4_COMPATIBLE_AUDIO_CODECS.has(aCodec)) {
       args.push('-c:a', 'copy');
-      // CRITICAL: Apply aac_adtstoasc ONLY when input container is 'ts' or 'aac' AND ffprobe confirms audio is 'aac'
+      // Apply aac_adtstoasc ONLY when input container is 'ts' or 'aac' AND ffprobe confirms audio is 'aac'
       if ((activeAudioContainer === 'ts' || activeAudioContainer === 'aac') && aCodec === 'aac') {
         args.push('-bsf:a', 'aac_adtstoasc');
       }
@@ -465,16 +605,34 @@ export function buildFfmpegArgs({ videoInput, audioInput = null, outputPath, for
     args.push('-an');
   }
 
-  if (audioInput && videoStream && separateAudioStream) {
+  // Switchable soft subtitle track handling
+  if (subtitleInputIndex >= 0) {
+    args.push(
+      '-c:s', format === 'mkv' ? 'srt' : 'mov_text',
+      '-metadata:s:s:0', `language=${subtitleLang}`,
+      '-disposition:s:0', '0'
+    );
+  }
+
+  // Never apply -shortest when subtitles are attached, or dialogue ending early would truncate video.
+  if (audioInput && videoStream && separateAudioStream && subtitleInputIndex < 0) {
     args.push('-shortest');
   }
 
-  args.push(
-    '-avoid_negative_ts', 'make_zero',
-    '-movflags', '+faststart',
-    '-f', 'mp4',
-    outputPath
-  );
+  if (format === 'mkv') {
+    args.push(
+      '-avoid_negative_ts', 'make_zero',
+      '-f', 'matroska',
+      outputPath
+    );
+  } else {
+    args.push(
+      '-avoid_negative_ts', 'make_zero',
+      '-movflags', '+faststart',
+      '-f', 'mp4',
+      outputPath
+    );
+  }
 
   return { args, warnings, videoCopyUsed };
 }
@@ -502,7 +660,7 @@ async function writeAllToHandle(fh, buf) {
 export function createCompanionSession({ send, hostDir = HOST_DIR }) {
   const jobs = new Map();
 
-  const spawnTracked = (job, binPath, args) => {
+  const spawnTracked = (job, binPath, args, { redactStderr = false } = {}) => {
     return new Promise((resolve, reject) => {
       if (job.cancelled) {
         reject(new Error('Job cancelled'));
@@ -537,7 +695,7 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
         if (code === 0) {
           resolve({ stdout, stderr });
         } else {
-          const detail = stderr.trim().split(/\r?\n/).slice(-4).join(' | ');
+          const detail = redactStderr ? '' : stderr.trim().split(/\r?\n/).slice(-4).join(' | ');
           reject(new Error(`Process exited with code ${code ?? signal}${detail ? `: ${detail}` : ''}`));
         }
       });
@@ -547,7 +705,8 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
   const probeFile = async (job, ffprobePath, filePath) => {
     const { stdout } = await spawnTracked(job, ffprobePath, [
       '-v', 'error',
-      '-show_entries', 'stream=codec_type,codec_name,width,height,sample_rate,channels,duration:format=duration,start_time',
+      '-protocol_whitelist', 'file',
+      '-show_entries', 'stream=codec_type,codec_name,width,height,sample_rate,channels,duration:format=format_name,duration,start_time',
       '-of', 'json',
       filePath
     ]);
@@ -592,6 +751,9 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
     if (sortedParts.length === 1) {
       const p = sortedParts[0];
       const probe = await probeFile(job, ffprobePath, p.filePath);
+      if (container === 'direct' && !/^(mov|mp4|matroska|webm|avi|mpegts|mpeg|ogg|flv|asf|aac|mp3)(,|$)/i.test(probe.format.format_name || '')) {
+        throw new Error('Unsupported direct media file.');
+      }
       return { path: p.filePath, isConcatList: false, container, probe };
     }
 
@@ -629,7 +791,9 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
         return `file '${safePath}'`;
       });
       await fsp.writeFile(listPath, `${listLines.join('\n')}\n`, 'utf8');
-      return { path: listPath, isConcatList: true, container, probe: probes[0] };
+      const duration = probes.every(p=>Number(p.format.duration)>0)
+        ? probes.reduce((sum,p)=>sum+Number(p.format.duration),0) : null;
+      return { path:listPath, isConcatList:true, container, probe:{...probes[0],format:{...probes[0].format,duration}} };
     }
 
     // Parameters differ across discontinuity boundaries — concatenate via ffmpeg concat filter into an intermediate MP4
@@ -706,7 +870,11 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             ffmpegPath,
             ffprobePath,
             ffmpegVersion,
-            downloadsDir
+            downloadsDir,
+            supportsMkv: true,
+            supportsSubtitles: true,
+            supportsAudioExport: Boolean(ffmpegPath && ffprobePath),
+            supportsTrim: Boolean(ffmpegPath && ffprobePath)
           });
           return;
         }
@@ -721,15 +889,23 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             return;
           }
 
+          const outputFormat = normalizeOutputFormat(msg.outputFormat);
+          const exportOptions = readExport(msg.exportOptions);
+          if (exportOptions && msg.subtitle) throw new Error('Subtitles are not available for audio or clips.');
+          const subtitlePayload = validateSubtitlePayload(msg.subtitle);
+
           const downloadsDir = await resolveDownloadsDir();
-          const { targetDir, filename } = validateAndResolveOutput(
+          const { targetDir, filename: videoFilename } = validateAndResolveOutput(
             msg.filename,
             msg.subfolder,
             downloadsDir,
-            msg.outputFormat || 'mp4'
+            outputFormat
           );
+          const filename = exportOptions?.audioFormat
+            ? videoFilename.replace(/\.(mp4|mkv)$/i, '.' + exportOptions.audioFormat) : videoFilename;
 
           const videoContainer = String(msg.videoContainer || 'ts').toLowerCase();
+          if (videoContainer === 'direct' && !exportOptions) throw new Error('Direct processing requires an export mode.');
           if (!VALID_VIDEO_CONTAINERS.has(videoContainer)) {
             throw new Error(`Unsupported videoContainer: "${videoContainer}".`);
           }
@@ -741,13 +917,36 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
           }
 
           const tempDir = path.join(os.tmpdir(), 'fvd-companion', jobId);
-          await fsp.mkdir(tempDir, { recursive: true });
+          await fsp.mkdir(tempDir, { recursive: true, mode: 0o700 });
+
+          let subtitle = null;
+          if (subtitlePayload) {
+            if (subtitlePayload.validSrt) {
+              const subtitlePath = path.join(tempDir, 'subtitle.srt');
+              if (!isPathInsideDir(tempDir, subtitlePath, false)) {
+                await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+                throw new Error('Invalid subtitle temp path.');
+              }
+              try {
+                await fsp.writeFile(subtitlePath, subtitlePayload.text, { encoding: 'utf8', mode: 0o600 });
+              } catch (err) {
+                await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+                throw err;
+              }
+              subtitle = { validSrt: true, path: subtitlePath, lang: subtitlePayload.lang };
+            } else {
+              subtitle = { validSrt: false, lang: subtitlePayload.lang, warning: subtitlePayload.warning };
+            }
+          }
 
           jobs.set(jobId, {
             jobId,
             tempDir,
             targetDir,
             requestedFilename: filename,
+            outputFormat,
+            exportOptions,
+            subtitle,
             videoContainer,
             hasAudio,
             audioContainer,
@@ -843,7 +1042,7 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             .filter((p) => p.track === 'audio' && p.bytes > 0)
             .sort((a, b) => a.partIndex - b.partIndex);
 
-          if (videoParts.length === 0) {
+          if (videoParts.length === 0 && !(job.exportOptions?.audioFormat && audioParts.length)) {
             await cleanupJobFiles(job);
             jobs.delete(jobId);
             send({ ok: false, type: 'error', jobId, error: 'No video data was received for this job.' });
@@ -855,11 +1054,13 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             type: 'job_progress',
             jobId,
             stage: 'remuxing',
-            message: 'Inspecting streams and remuxing into faststart MP4...'
+            message: job.exportOptions?.audioFormat ? 'Extracting audio…' : job.exportOptions?.trim ? 'Cutting clip…' : job.outputFormat === 'mkv'
+              ? 'Inspecting streams and remuxing into MKV...'
+              : 'Inspecting streams and remuxing into faststart MP4...'
           });
 
           const warnings = [];
-          const videoInput = await prepareTrackInput(
+          const videoInput = videoParts.length ? await prepareTrackInput(
             job,
             'video',
             videoParts,
@@ -867,7 +1068,7 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             ffmpegPath,
             ffprobePath,
             warnings
-          );
+          ) : null;
 
           let audioInput = null;
           if (audioParts.length > 0) {
@@ -884,47 +1085,91 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
 
           if (job.cancelled) return;
 
+          let subtitleInput = null;
+          if (job.subtitle) {
+            if (job.subtitle.validSrt && job.subtitle.path) {
+              subtitleInput = { path: job.subtitle.path, lang: job.subtitle.lang };
+            } else {
+              warnings.push(job.subtitle.warning || 'Subtitle content was invalid; saved video without subtitles.');
+            }
+          }
+
           await fsp.mkdir(job.targetDir, { recursive: true });
           let target = resolveCollisionPath(job.targetDir, job.requestedFilename);
+          // Independent native hosts can receive equal names from a batch.
+          // Never share a partial output or overwrite a completed sibling.
+          target.partPath += '.' + job.jobId;
           job.partOutputPath = target.partPath;
 
-          const firstAttempt = buildFfmpegArgs({
-            videoInput,
-            audioInput,
-            outputPath: target.partPath,
-            forceVideoTranscode: false
-          });
-          warnings.push(...firstAttempt.warnings);
+          let activeWarnings = [];
+          let usedVideoCopy = false;
+          let usedAudioCopy = false;
+          let usedSubtitle = Boolean(subtitleInput);
+          let retriedTranscode = false;
+          let subtitleEmbedded = false;
 
-          let retried = false;
-          let usedVideoCopy = firstAttempt.videoCopyUsed;
+          const runMuxAttempt = async (withSubtitle, forceVideoTranscode) => {
+            await fsp.rm(target.partPath, { force: true }).catch(() => {});
+            const attempt = job.exportOptions ? exportPlan({
+              videoInput, audioInput, options:job.exportOptions, format:job.outputFormat,
+              output:target.partPath, forceVideoTranscode
+            }) : buildFfmpegArgs({
+              videoInput,
+              audioInput,
+              subtitleInput: withSubtitle ? subtitleInput : null,
+              outputFormat: job.outputFormat,
+              outputPath: target.partPath,
+              forceVideoTranscode
+            });
+            activeWarnings = attempt.warnings;
+            usedVideoCopy = attempt.videoCopyUsed;
+            usedAudioCopy = attempt.audioCopyUsed === true;
+            usedSubtitle = Boolean(withSubtitle && subtitleInput);
+            await spawnTracked(job, ffmpegPath, attempt.args, { redactStderr: usedSubtitle });
+          };
 
           const runTranscodeRetry = async (reasonWarning) => {
-            retried = true;
-            usedVideoCopy = false;
-            await fsp.rm(target.partPath, { force: true }).catch(() => {});
+            retriedTranscode = true;
             if (reasonWarning) {
               warnings.push(reasonWarning);
             }
-            const retryAttempt = buildFfmpegArgs({
-              videoInput,
-              audioInput,
-              outputPath: target.partPath,
-              forceVideoTranscode: true
-            });
-            warnings.push(...retryAttempt.warnings);
-            await spawnTracked(job, ffmpegPath, retryAttempt.args);
+            if (usedSubtitle) {
+              try {
+                await runMuxAttempt(true, true);
+                return;
+              } catch (err) {
+                if (job.cancelled) return;
+                // Preserve video even if subtitle caused transcode failure
+                warnings.push('Subtitle embedding failed; saved video without subtitles.');
+                await runMuxAttempt(false, true);
+                return;
+              }
+            }
+            await runMuxAttempt(false, true);
           };
 
           try {
-            await spawnTracked(job, ffmpegPath, firstAttempt.args);
+            await runMuxAttempt(usedSubtitle, false);
           } catch (err) {
             if (job.cancelled) return;
-            if (!usedVideoCopy) {
-              throw err;
+            if (usedSubtitle) {
+              // Retry without captions FIRST to preserve original video quality and requested format
+              warnings.push('Subtitle embedding failed; saved video without subtitles.');
+              try {
+                await runMuxAttempt(false, false);
+              } catch (retryErr) {
+                if (job.cancelled) return;
+                if (!usedVideoCopy) {
+                  throw retryErr;
+                }
+                await runTranscodeRetry(null);
+              }
+            } else {
+              if (!usedVideoCopy && !usedAudioCopy) {
+                throw err;
+              }
+              await runTranscodeRetry(usedAudioCopy ? 'Audio copy failed. Re-encoded the track instead.' : null);
             }
-            // Retry with H.264 video transcode when stream copy fails
-            await runTranscodeRetry(null);
           }
 
           if (job.cancelled) return;
@@ -934,8 +1179,12 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             throw new Error('FFmpeg produced an empty output file.');
           }
 
-          if (!retried && usedVideoCopy) {
-            const outProbe = await probeFile(job, ffprobePath, target.partPath);
+          if (job.exportOptions) {
+            const output = await probeFile(job, ffprobePath, target.partPath);
+            if (job.cancelled) return;
+            checkResult(output, job.exportOptions, usedVideoCopy);
+          } else if ((!retriedTranscode && usedVideoCopy) || usedSubtitle) {
+            let outProbe = await probeFile(job, ffprobePath, target.partPath);
             if (job.cancelled) return;
             const fmtDur = Number(outProbe.format?.duration);
             const vidStream = outProbe.streams.find((s) => s.codec_type === 'video');
@@ -945,7 +1194,7 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
               : (Number.isFinite(vidDur) && vidDur > 0 ? vidDur : 0);
             const inputHadVideo = (videoInput.probe?.streams || []).some((s) => s.codec_type === 'video');
 
-            if (!(dur > 0) || (inputHadVideo && !vidStream)) {
+            if (!retriedTranscode && usedVideoCopy && (!(dur > 0) || (inputHadVideo && !vidStream))) {
               const reason = !(dur > 0)
                 ? 'invalid or zero duration'
                 : 'missing video stream';
@@ -957,16 +1206,42 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
               if (!stat || stat.size <= 0) {
                 throw new Error('FFmpeg produced an empty output file.');
               }
+              if (usedSubtitle) {
+                outProbe = await probeFile(job, ffprobePath, target.partPath);
+                if (job.cancelled) return;
+              }
+            }
+
+            if (usedSubtitle) {
+              const subStream = outProbe.streams.find((s) => s.codec_type === 'subtitle');
+              if (subStream) {
+                subtitleEmbedded = true;
+              } else {
+                warnings.push('Subtitle track was not present in the output file; saved video without subtitles.');
+              }
             }
           }
 
-          // Re-check collision immediately before atomic rename
-          if (fs.existsSync(target.finalPath)) {
-            const refreshed = resolveCollisionPath(job.targetDir, job.requestedFilename);
-            target = { ...target, finalPath: refreshed.finalPath, finalFilename: refreshed.finalFilename };
-          }
+          warnings.push(...activeWarnings);
 
-          await fsp.rename(target.partPath, target.finalPath);
+          // Publish exclusively, even if two companion processes finish together.
+          for (;;) {
+            if (job.cancelled) return;
+            try {
+              try {
+                await fsp.link(target.partPath, target.finalPath);
+              } catch (err) {
+                if (!['ENOTSUP','EPERM','EACCES','EXDEV','EINVAL','ENOSYS'].includes(err.code)) throw err;
+                await fsp.copyFile(target.partPath, target.finalPath, fs.constants.COPYFILE_EXCL);
+              }
+              break;
+            } catch (err) {
+              if (err.code !== 'EEXIST') throw err;
+              const refreshed = resolveCollisionPath(job.targetDir, job.requestedFilename);
+              target = { ...target, finalPath: refreshed.finalPath, finalFilename: refreshed.finalFilename };
+            }
+          }
+          await fsp.rm(target.partPath, {force:true}).catch(() => {});
           job.partOutputPath = null;
 
           await cleanupJobFiles(job);
@@ -978,6 +1253,8 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             jobId,
             outputPath: target.finalPath,
             filename: target.finalFilename,
+            outputFormat: job.exportOptions?.audioFormat || job.outputFormat,
+            subtitleEmbedded,
             byteLength: stat.size,
             remuxEngine: 'ffmpeg',
             warnings

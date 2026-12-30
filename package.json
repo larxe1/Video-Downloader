@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/media-utils.test.mjs",
+    "test": "node --test --test-timeout=60000 tests/*.test.mjs",
     "dev:reload": "node scripts/dev-reload-server.mjs"
   }
 }

@@ -1,5 +1,12 @@
 import { initDevReloader, setDevReloadEnabled } from './dev-reloader.js';
 import { parseMpd } from './dash-utils.js';
+import { defaults as DEFAULT_SETTINGS, normalizeSettings, planTracks, readSettings } from './download-policy.js';
+import { browserState, claimJobs, patchJob, publicJob, settled } from './queue.js';
+import { loadSubtitle } from './subtitles.js';
+import { makeOutputName, validateExport } from './organize.js';
+import { historyKey, readHistoryState, nextHistory, clearedHistory } from './history.js';
+import { createMeter } from './rates.js';
+import { fetchWithRetry } from '../offscreen/transfer.js';
 import {
   classifyHlsPlaylistRole,
   classifyMediaRequest,
@@ -13,33 +20,20 @@ import {
   parseContentRangeTotal,
   parseM3u8,
   reconcileHlsItems,
-  sanitizeFilename,
   sanitizeThumbnailUrl
 } from './media-utils.js';
 
 const STORAGE_KEYS = {
+  SIDECARS: 'subtitleSaves',
   TAB_MEDIA: 'tabMedia',
   TAB_META: 'tabMeta',
   JOBS: 'downloadJobs',
-  BLOB_MAP: 'blobDownloadMap',
   SETTINGS: 'userSettings'
 };
 
-const DEFAULT_SETTINGS = {
-  subfolder: 'FreeVideoDownloader',
-  saveAs: false,
-  autoReload: true
-};
-
 const MAX_ITEMS_PER_TAB = 80;
+const measure = createMeter();
 const NATIVE_HOST_NAME = 'com.freevideodownloader.companion';
-const ACTIVE_JOB_STATUSES = new Set([
-  'preparing',
-  'downloading',
-  'assembling',
-  'remuxing',
-  'saving'
-]);
 
 const DNR_RULE_ID_MIN = 10000;
 const DNR_RULE_ID_MAX = 19999;
@@ -326,8 +320,17 @@ async function cleanupStaleDnrRules() {
   if (!chrome.declarativeNetRequest?.getSessionRules) return;
   try {
     const rules = await chrome.declarativeNetRequest.getSessionRules();
+    // The session outlives the worker. Reconnect existing rule IDs only to
+    // their live owners so finishing or cancelling still removes them.
+    const live = new Set(rules.map(rule => rule.id));
+    for (const job of Object.values(await readJobs())) {
+      if (settled.has(job.status) || !live.has(job.ruleId)) continue;
+      activeDnrRuleIds.add(job.ruleId);
+      if (job.kind === 'direct') downloadDnrRuleIds.set(String(job.downloadId), job.ruleId);
+      else jobDnrRuleIds.set(job.id, job.ruleId);
+    }
     const staleIds = rules
-      .filter((r) => r.id >= DNR_RULE_ID_MIN && r.id <= DNR_RULE_ID_MAX)
+      .filter((r) => r.id >= DNR_RULE_ID_MIN && r.id <= DNR_RULE_ID_MAX && !activeDnrRuleIds.has(r.id))
       .map((r) => r.id);
     if (staleIds.length > 0) {
       await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: staleIds });
@@ -382,11 +385,7 @@ async function cleanupJobDnrRule(jobId) {
 
 async function getSettings() {
   const data = await chrome.storage.local.get({ [STORAGE_KEYS.SETTINGS]: DEFAULT_SETTINGS });
-  const merged = { ...DEFAULT_SETTINGS, ...data[STORAGE_KEYS.SETTINGS] };
-  return {
-    ...merged,
-    autoReload: merged.autoReload !== false
-  };
+  return readSettings(data[STORAGE_KEYS.SETTINGS]);
 }
 
 function chooseBetterTitle(incoming, existing, pageUrl = '') {
@@ -428,6 +427,7 @@ function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '') {
       formatLabel: classified.formatLabel,
       mimeType: classified.mimeType,
       sizeBytes: videoInfo.sizeBytes ?? classified.sizeBytes,
+      subtitleTracks: videoInfo.subtitleTracks || [],
       width: videoInfo.width || 0,
       height: videoInfo.height || 0,
       duration: videoInfo.duration ?? null,
@@ -456,6 +456,7 @@ function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '') {
     formatLabel: 'VIDEO',
     mimeType: '',
     sizeBytes: videoInfo.sizeBytes ?? null,
+    subtitleTracks: videoInfo.subtitleTracks || [],
     width: videoInfo.width || 0,
     height: videoInfo.height || 0,
     duration: videoInfo.duration ?? null,
@@ -624,6 +625,7 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
           hlsRole: item.hlsRole || prev.hlsRole,
           hasSeparateAudio: typeof item.hasSeparateAudio === 'boolean' ? item.hasSeparateAudio : prev.hasSeparateAudio,
           audioUrl: item.audioUrl !== undefined ? item.audioUrl : prev.audioUrl,
+          subtitleTracks: item.subtitleTracks ?? prev.subtitleTracks,
           poster: sanitizeThumbnailUrl(item.poster) || prev.poster || null,
           frameThumbnail: sanitizeThumbnailUrl(item.frameThumbnail) || prev.frameThumbnail || null,
           detectedAt: Math.max(prev.detectedAt || 0, item.detectedAt || 0)
@@ -787,39 +789,40 @@ async function clearTabMedia(tabId) {
   await updateBadge(tabId, 0);
 }
 
+let creatingOffscreen;
 async function ensureOffscreenDocument() {
-  const contexts = await chrome.runtime.getContexts({
-    contextTypes: ['OFFSCREEN_DOCUMENT']
-  });
-  if (contexts.length > 0) return;
-
-  await chrome.offscreen.createDocument({
-    url: 'offscreen/offscreen.html',
-    reasons: ['BLOBS'],
-    justification: 'Download and assemble HLS/DASH video segments into a single video file.'
-  });
+  creatingOffscreen ??= (async () => {
+    const contexts = await chrome.runtime.getContexts({contextTypes: ['OFFSCREEN_DOCUMENT']});
+    if (contexts.length) return;
+    await chrome.offscreen.createDocument({
+      url: 'offscreen/offscreen.html',
+      reasons: ['BLOBS'],
+      justification: 'Download and assemble HLS/DASH video segments into a single video file.'
+    });
+  })().finally(() => { creatingOffscreen = null; });
+  await creatingOffscreen;
 }
 
 async function updateDownloadJob(jobId, patch) {
-  return serializeStorageOp(async () => {
-    const data = await chrome.storage.session.get({ [STORAGE_KEYS.JOBS]: {} });
-    const jobs = data[STORAGE_KEYS.JOBS];
-    const current = jobs[jobId] || { id: jobId };
-    jobs[jobId] = { ...current, ...patch, updatedAt: Date.now() };
-
-    const entries = Object.values(jobs).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    if (entries.length > 12) {
-      const trimmed = {};
-      for (const item of entries.slice(0, 12)) {
-        trimmed[item.id] = item;
-      }
-      await chrome.storage.session.set({ [STORAGE_KEYS.JOBS]: trimmed });
-      return trimmed[jobId];
-    }
-
-    await chrome.storage.session.set({ [STORAGE_KEYS.JOBS]: jobs });
-    return jobs[jobId];
+  const job = await editJobs(jobs => {
+    const next = patchJob(jobs, jobId, patch);
+    if (next) Object.assign(next, measure(next));
+    return next;
   });
+  if (job && settled.has(job.status)) {
+    if (job.status === 'completed' && job.historyKey) {
+      await serializeStorageOp(async () => {
+        const data = await chrome.storage.local.get({userSettings:{},downloadHistory:null});
+        if (!data.userSettings?.historyEnabled) return;
+        const state = readHistoryState(data);
+        const next = nextHistory(state, job);
+        if (next !== state) await chrome.storage.local.set({downloadHistory:next});
+      }).catch(() => {}); // Optional history must not block a saved video.
+    }
+    if (job.status === 'completed' && job.sidecar) saveSidecar(job).catch(() => {});
+    pumpQueue().catch(() => {});
+  }
+  return job;
 }
 
 // --- Native Messaging Client (FFmpeg Companion) ---
@@ -864,6 +867,10 @@ async function checkCompanionStatus(forceRefresh = false) {
         if (msg?.ok && msg?.type === 'pong') {
           finish({
             connected: true,
+            supportsMkv: msg.supportsMkv === true,
+            supportsSubtitles: msg.supportsSubtitles === true,
+            supportsAudioExport: msg.supportsAudioExport === true,
+            supportsTrim: msg.supportsTrim === true,
             version: msg.version || '',
             ffmpegPath: msg.ffmpegPath || '',
             ffprobePath: msg.ffprobePath || '',
@@ -946,6 +953,9 @@ async function startCompanionJob({
   jobId,
   filename,
   subfolder,
+  outputFormat = 'mp4',
+  exportOptions = null,
+  subtitle = null,
   videoContainer = 'ts',
   hasAudio = false,
   audioContainer
@@ -1026,9 +1036,8 @@ async function startCompanionJob({
         outputPath: msg.outputPath,
         bytesDownloaded: msg.byteLength,
         progress: 100,
-        note: result.warnings.length > 0
-          ? `Faststart MP4 (FFmpeg) — ${result.warnings[0]}`
-          : 'Faststart MP4 (FFmpeg)',
+        note: [exportOptions?.audioFormat ? exportOptions.audioFormat.toUpperCase() + ' (FFmpeg)' :
+          outputFormat === 'mkv' ? 'MKV (FFmpeg)' : 'Faststart MP4 (FFmpeg)', ...result.warnings].join(' · '),
         error: null
       }).catch(() => {});
       cleanupJobDnrRule(jobId).catch(() => {});
@@ -1086,7 +1095,9 @@ async function startCompanionJob({
         jobId,
         filename,
         subfolder: subfolder || '',
-        outputFormat: 'mp4',
+        outputFormat,
+        ...(exportOptions ? {exportOptions} : {}),
+        subtitle,
         videoContainer,
         hasAudio: Boolean(hasAudio),
         ...(audioContainer ? { audioContainer } : {})
@@ -1189,7 +1200,7 @@ async function finishCompanionJob(jobId) {
 
     updateDownloadJob(jobId, {
       status: 'remuxing',
-      note: 'Remuxing to faststart MP4…'
+      note: 'Finishing video…'
     }).catch(() => {});
 
     try {
@@ -1405,21 +1416,27 @@ async function probeHlsMetadata(url, headers = null) {
   );
 }
 
-async function inspectHlsVariants(url, tabId = -1) {
+async function fetchManifest(url) {
+  return fetchWithRetry(url, {
+    init: { credentials: 'include' },
+    signal: AbortSignal.timeout(25000),
+    readBody: response => response.text(),
+    makeHttpError: status => `Could not read stream manifest (HTTP ${status})`
+  });
+}
+
+async function inspectHlsVariants(url, tabId = -1, forDownload = false) {
   const headers = await resolveRequestHeaders(url, tabId);
   return withDnrHeaders(
     [url],
     headers,
     async () => {
-      const res = await fetch(url, { credentials: 'include' });
-      if (!res.ok) {
-        throw new Error(`Could not inspect stream (HTTP ${res.status})`);
-      }
-      const text = await res.text();
+      const {res, data:text} = await fetchManifest(url);
       const parsed = parseM3u8(text, res.url || url);
 
       if (parsed.type === 'master' && parsed.variants.length > 0) {
         recordMasterHlsRelations(url, parsed);
+        if (forDownload) return parsed; // Offscreen will inspect the selected rendition.
         let totalDuration = 0;
         let isLive = false;
         let drmProtected = false;
@@ -1455,11 +1472,7 @@ async function inspectDashVariants(url, tabId = -1) {
     [url],
     headers,
     async () => {
-      const res = await fetch(url, { credentials: 'include' });
-      if (!res.ok) {
-        throw new Error(`Could not inspect DASH manifest (HTTP ${res.status})`);
-      }
-      const xmlText = await res.text();
+      const {res, data:xmlText} = await fetchManifest(url);
       const parsed = parseMpd(xmlText, res.url || url);
 
       if (parsed && Array.isArray(parsed.videoTracks)) {
@@ -1597,15 +1610,389 @@ async function enrichItemSize(tabId, item) {
 
 // --- Download Starters ---
 
-async function startDirectDownload({ url, title, ext, tabId }) {
-  const settings = await getSettings();
-  const cleanedTitle = cleanVideoTitle(title, { pageUrl: url }) || getNameFromUrl(url);
-  const filename = sanitizeFilename(
-    cleanedTitle,
-    ext || 'mp4',
-    settings.subfolder
-  );
+async function readJobs() {
+  return (await chrome.storage.session.get({ [STORAGE_KEYS.JOBS]: {} }))[STORAGE_KEYS.JOBS];
+}
 
+function editJobs(fn) {
+  return serializeStorageOp(async () => {
+    const jobs = await readJobs();
+    const result = fn(jobs);
+    if (result != null) await chrome.storage.session.set({ [STORAGE_KEYS.JOBS]: jobs });
+    return result;
+  });
+}
+
+async function pumpQueue() {
+  const { maxConcurrent } = await getSettings();
+  const claims = await editJobs(jobs => {
+    const ready = claimJobs(jobs, maxConcurrent);
+    return ready.length ? ready : null;
+  });
+  for (const job of claims || []) {
+    launchJob(job).catch(async err => {
+      await cleanupJobDnrRule(job.id);
+      await updateDownloadJob(job.id, {status:'error', error:err?.message || 'Download could not start.'});
+    }).catch(() => {});
+  }
+}
+
+const startKinds = new Map([
+  ['START_DIRECT_DOWNLOAD','direct'], ['START_HLS_DOWNLOAD','hls'],
+  ['START_DASH_DOWNLOAD','dash'], ['START_MSE_DOWNLOAD','mse']
+]);
+
+async function allowLocalHistory(tabId) {
+  if (chrome.extension?.inIncognitoContext) return false;
+  if (!chrome.tabs?.get) return true;
+  if (!Number.isInteger(tabId) || tabId < 0) return false;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  return Boolean(tab && !tab.incognito);
+}
+
+function outputPathFor(request, options, plan = {}) {
+  const direct = request.type === 'START_DIRECT_DOWNLOAD' && !request.exportOptions;
+  const ext = request.exportOptions?.audioFormat || (direct ? request.ext || 'mp4' : options.outputFormat);
+  if (!/^(mp4|m4v|webm|mov|mkv|ogv|flv|avi|3gp|mp3|m4a)$/i.test(ext)) {
+    throw new Error('Unsupported output file type.');
+  }
+  const title = cleanVideoTitle(request.title, {pageUrl:request.url}) || getNameFromUrl(request.url) || 'Video';
+  return makeOutputName({
+    title, site:request.site || safeHostFromUrl(request.url), quality:plan.qualityLabel || request.qualityLabel ||
+      (options.filenameTemplate && request.sourceHeight ? request.sourceHeight + 'p' : ''),
+    language:plan.language || '', ext, settings:options, filenameOverride:request.filenameOverride,
+    exportOptions:request.exportOptions, date:new Date(request.requestedAt)
+  });
+}
+
+// Stage a whole selection before a single session write. Closing the popup
+// or declining a duplicate warning cannot leave half of a batch queued.
+async function enqueue(message) {
+  await queueReady;
+  const batch = message.type === 'START_BATCH';
+  const items = batch ? message.items : [message];
+  if (!Array.isArray(items) || !items.length || items.length > MAX_ITEMS_PER_TAB) {
+    throw new Error('Select between 1 and 80 videos.');
+  }
+  const tabId = message.tabId;
+  const result = await serializeStorageOp(async () => {
+    const [options, session] = await Promise.all([getSettings(),
+      chrome.storage.session.get({tabMedia:{},downloadJobs:{}})]);
+    const detected = session.tabMedia[String(tabId)] || [];
+    const jobs = session.downloadJobs;
+    const pending = Object.values(jobs).filter(j => !settled.has(j.status));
+    const history = options.historyEnabled && await allowLocalHistory(tabId)
+      ? readHistoryState(await chrome.storage.local.get({downloadHistory:null})) : null;
+    const staged = [];
+    const seen = new Set();
+    const now = Date.now();
+    for (const item of items) {
+      const kind = startKinds.get(item?.type);
+      if (!kind || (batch && (kind === 'mse' || (item.tabId != null && item.tabId !== tabId)))) {
+        throw new Error('Batch downloads require files or playlists from this tab.');
+      }
+      const source = detected.find(v => (v.kind === kind || (!batch && !v.kind)) && (kind === 'mse'
+        ? v.streamId === item.streamId && v.frameId === item.frameId : v.url === item.url));
+      if (batch && !source) throw new Error('The page changed. Rescan before downloading.');
+      if (source?.drmProtected || detected.some(v => v.drmProtected && v.url && v.url === item.url)) {
+        throw new Error('Protected video cannot be downloaded.');
+      }
+      if (kind !== 'mse' && !/^https?:\/\//i.test(item.url)) throw new Error('Unsupported video URL.');
+      const key = source?.dedupeKey || item.url;
+      if (batch && seen.has(key)) continue;
+      seen.add(key);
+      const exportOptions = validateExport(item.exportOptions);
+      if (kind === 'mse' && exportOptions) throw new Error('Choose a file or playlist to export.');
+      if (source?.isLive && exportOptions?.trim) throw new Error('Choose an on-demand video for trimming.');
+      if (kind === 'mse' && pending.filter(j => !['paused','interrupted'].includes(j.status)).length >= options.maxConcurrent) {
+        throw new Error('Buffered video cannot wait in the queue. Try again when a slot is free.');
+      }
+      const prefs = item.audioLanguage == null ? options : normalizeSettings({...options,audioLanguage:item.audioLanguage});
+      const request = { ...item, tabId, requestedAt:now, exportOptions, sourceHeight:source?.height,
+        site:safeHostFromUrl(source?.pageUrl || source?.referrer || source?.referer || source?.url),
+        url:kind === 'mse' ? source?.url || '' : item.url,
+        subtitleTracks:kind === 'direct' ? source?.subtitleTracks || [] : [] };
+      const entry = {id:kind + '_' + crypto.randomUUID(), kind, request, options:prefs,
+        filename:outputPathFor(request,prefs), queuedAt:now, status:'queued', progress:0};
+      if (history && kind !== 'mse') {
+        entry.historyKey = await historyKey(request,prefs);
+        entry.historyGeneration = history.generation;
+      }
+      staged.push(entry);
+    }
+    if (pending.length + staged.length > MAX_ITEMS_PER_TAB) throw new Error('Queue full. Finish or cancel a download first.');
+    const repeats = staged.filter(j => j.historyKey && history.entries.some(old => old.id === j.historyKey));
+    if (repeats.length && message.allowDuplicate !== true) {
+      return {ok:false,duplicate:true,error:repeats.length === 1
+        ? 'This selection includes a previously saved video. Download again?'
+        : repeats.length + ' selected videos were previously saved. Download them again?'};
+    }
+    for (const entry of staged) patchJob(jobs,entry.id,entry,now);
+    await chrome.storage.session.set({downloadJobs:jobs});
+    return {ok:true,staged};
+  });
+  if (!result.ok) return result;
+  await pumpQueue();
+  const jobs = await readJobs();
+  const waiting = result.staged.filter(j => jobs[j.id]?.status === 'queued').length;
+  if (batch) return {ok:true,count:result.staged.length,queued:waiting};
+  const [entry] = result.staged;
+  return {ok:true,jobId:entry.id,filename:entry.filename,queued:waiting > 0};
+}
+
+async function launchJob(job) {
+  const {id:jobId, kind} = job;
+  const options = readSettings(job.options);
+  const request = {type:'START_' + kind.toUpperCase() + '_DOWNLOAD', requestedAt:job.queuedAt || Date.now(), ...job.request};
+  if (job.resuming) {
+    await resumeClaimed(job);
+    return;
+  }
+  if (kind === 'mse') {
+    const result = await startMseDownload({ ...request, jobId, settings:options, displayFilename:job.filename });
+    if (!result.ok) throw new Error(result.error);
+    return;
+  }
+  const parsed = kind === 'hls' ? await inspectHlsVariants(request.url, request.tabId, true)
+    : kind === 'dash' ? await inspectDashVariants(request.url, request.tabId)
+    : { subtitleTracks: request.subtitleTracks };
+  const {exportOptions} = request;
+  const plan = planTracks(kind, parsed, exportOptions ? {...request,subtitleMode:'off'} : request, options);
+  const companion = kind === 'direct' && !exportOptions ? null : await checkCompanionStatus();
+  if (exportOptions?.audioFormat && !companion?.supportsAudioExport) {
+    throw new Error('Audio extraction needs the updated FFmpeg Companion.');
+  }
+  if (exportOptions?.trim && !companion?.supportsTrim) throw new Error('Trimming needs the updated FFmpeg Companion.');
+  if (exportOptions?.trim && parsed.isLive) throw new Error('Choose an on-demand video for trimming.');
+  if (!exportOptions?.audioFormat && (kind !== 'direct' || exportOptions) && options.outputFormat === 'mkv' && !companion?.supportsMkv) {
+    throw new Error('MKV needs the updated FFmpeg Companion. Choose MP4 or update the companion.');
+  }
+  const baseFilename = outputPathFor(request,options,plan);
+  const settings = {...options, subfolder:baseFilename.split('/').slice(0,-1).join('/')};
+  if (exportOptions?.trim && options.subtitleMode !== 'off') plan.warnings.push('Clips do not include subtitles.');
+  let subtitle = null;
+  let sidecar = plan.subtitle;
+  if (plan.subtitle && plan.mode === 'embed') {
+    if (companion?.supportsSubtitles) {
+      try {
+        const loaded = await loadSubtitle(plan.subtitle, AbortSignal.timeout(25000));
+        if (new TextEncoder().encode(loaded.text).length <= 400000) {
+          subtitle = { text:loaded.text, lang:/^[a-zA-Z0-9_-]{1,32}$/.test(loaded.lang) ? loaded.lang : 'und' };
+          sidecar = null;
+        } else plan.warnings.push('Subtitles too large to embed. Saving separately.');
+      } catch {
+        plan.warnings.push('Could not prepare subtitles. Saving video only.');
+        sidecar = null;
+      }
+    } else plan.warnings.push('Embedding unavailable here. Saving subtitles separately.');
+  }
+  await updateDownloadJob(jobId, {
+    filename:baseFilename, warning:plan.warnings.join(' '), sidecar:sidecar || null,
+    saveAs:options.saveAs && !companion?.connected, subfolder:settings.subfolder
+  });
+  const args = { ...request, ...plan, jobId, settings, baseFilename, companion, subtitle };
+  if (kind === 'direct' && exportOptions) {
+    await ensureOffscreenDocument();
+    const ack = await chrome.runtime.sendMessage({
+      type:'OFFSCREEN_DOWNLOAD_DIRECT', jobId, url:request.url, baseFilename, exportOptions,
+      useNativeCompanion:true, outputFormat:settings.outputFormat, subfolder:settings.subfolder
+    });
+    if (!ack?.ok) throw new Error(ack?.error || 'File export could not start.');
+  } else if (kind === 'direct') {
+    const { downloadId, filename } = await startDirectDownload(args);
+    await updateDownloadJob(jobId, { downloadId, filename, status:'downloading',
+      ruleId:downloadDnrRuleIds.get(String(downloadId)) ?? null });
+    await syncBrowserJob(downloadId);
+  } else if (kind === 'hls') {
+    await startHlsDownload(args);
+  } else {
+    await startDashDownload(args);
+  }
+}
+
+// Only save a sidecar after the video has been successfully written. A
+// missing subtitle or a declined file dialog must never fail a completed video.
+async function saveSidecar(job) {
+  let warning = '';
+  let blobUrl = null;
+  const blobJobId = 'srt_' + job.id;
+  try {
+    const {text, lang} = await loadSubtitle(job.sidecar, AbortSignal.timeout(25000));
+    const suffix = String(lang || '').replace(/[^a-z0-9-]/gi, '').slice(0, 24);
+    let name = job.filename.split(/[\\/]/).pop();
+    if (job.downloadId != null) {
+      const [file] = await chrome.downloads.search({ id:job.downloadId });
+      if (file?.filename) name = file.filename.split(/[\\/]/).pop();
+    }
+    const base = name.replace(/\.[^.]+$/, '') + (suffix ? '.' + suffix : '');
+    const filename = (job.subfolder ? job.subfolder + '/' : '') + base + '.srt';
+    let url = 'data:application/x-subrip;charset=utf-8,' + encodeURIComponent(text);
+    if (url.length > 1024 * 1024) {
+      await ensureOffscreenDocument();
+      const result = await chrome.runtime.sendMessage({type:'OFFSCREEN_SUBTITLE_BLOB',jobId:blobJobId,text});
+      if (!result?.ok || !result.blobUrl) throw new Error('Could not prepare a large subtitle.');
+      url = blobUrl = result.blobUrl;
+    }
+    const id = await chrome.downloads.download({url, filename, saveAs:Boolean(job.saveAs)});
+    await serializeStorageOp(async () => {
+      const { subtitleSaves } = await chrome.storage.session.get({ [STORAGE_KEYS.SIDECARS]: {} });
+      subtitleSaves[id] = { jobId:job.id, blobUrl, blobJobId };
+      await chrome.storage.session.set({ [STORAGE_KEYS.SIDECARS]: subtitleSaves });
+    });
+    blobUrl = null; // Browser now owns the save; release on terminal state.
+    await syncSidecar(id);
+  } catch {
+    if (blobUrl) releaseBlob(blobJobId, blobUrl);
+    warning = 'Could not save subtitles. The video was saved.';
+  }
+  await editJobs(jobs => {
+    const saved = jobs[job.id];
+    if (!saved) return null;
+    delete saved.sidecar;
+    saved.warning = [saved.warning, warning].filter(Boolean).join(' ');
+    return saved;
+  });
+}
+
+function releaseBlob(jobId, blobUrl) {
+  chrome.runtime.sendMessage({type:'OFFSCREEN_REVOKE_BLOB', jobId, blobUrl}).catch(() => {});
+}
+
+async function syncSidecar(id) {
+  const { subtitleSaves } = await chrome.storage.session.get({ [STORAGE_KEYS.SIDECARS]: {} });
+  if (!subtitleSaves[id]) return;
+  const [file] = await chrome.downloads.search({id});
+  if (file?.state === 'in_progress') return;
+  const entry = await serializeStorageOp(async () => {
+    const current = (await chrome.storage.session.get({ [STORAGE_KEYS.SIDECARS]: {} }))[STORAGE_KEYS.SIDECARS];
+    const record = current[id];
+    if (!record) return null;
+    delete current[id];
+    await chrome.storage.session.set({ [STORAGE_KEYS.SIDECARS]: current });
+    return record;
+  });
+  if (!entry) return;
+  if (entry.blobUrl) releaseBlob(entry.blobJobId, entry.blobUrl);
+  if (file?.state !== 'complete') await editJobs(jobs => {
+    const saved = jobs[entry.jobId];
+    if (!saved) return null;
+    saved.warning = 'Subtitle save interrupted. The video was saved.';
+    return saved;
+  });
+}
+
+async function syncBrowserJob(downloadId) {
+  const job = Object.values(await readJobs()).find(j => j.downloadId === downloadId && !settled.has(j.status));
+  if (!job) return syncSidecar(downloadId);
+  const [file] = await chrome.downloads.search({ id:downloadId });
+  if (!file) {
+    await updateDownloadJob(job.id, {status:'error', error:'The browser no longer has this download.'});
+    return;
+  }
+  const patch = browserState(file);
+  if (job.status === 'saving' && file.state === 'in_progress') return;
+  if (job.status === 'queued' && job.resuming && ['paused','interrupted'].includes(patch.status)) return;
+  if (settled.has(patch.status)) {
+    const rule = downloadDnrRuleIds.get(String(downloadId));
+    downloadDnrRuleIds.delete(String(downloadId));
+    await removeDnrRule(rule);
+    if (job.blobUrl) {
+      releaseBlob(job.id, job.blobUrl);
+      patch.blobUrl = null;
+    }
+  }
+  await updateDownloadJob(job.id, patch);
+  if (patch.status === 'paused' || patch.status === 'interrupted') await pumpQueue();
+}
+
+async function resumeClaimed(job) {
+  try {
+    if (job.downloadId != null) {
+      await chrome.downloads.resume(job.downloadId);
+      await syncBrowserJob(job.downloadId);
+    } else {
+      const res = await chrome.runtime.sendMessage({type:'OFFSCREEN_RESUME', jobId:job.id});
+      if (!res?.ok) throw new Error(res?.error || 'Stream is no longer paused.');
+      // The last buffered packet may have already moved the job to finalization.
+      await editJobs(jobs => jobs[job.id]?.status === 'preparing'
+        ? patchJob(jobs, job.id, {status:'downloading', resuming:false, note:''}) : null);
+    }
+  } catch (error) {
+    if (job.downloadId != null) {
+      await syncBrowserJob(job.downloadId);
+      await updateDownloadJob(job.id, {warning:'The browser could not resume this download.'});
+      return;
+    }
+    throw error;
+  }
+}
+
+async function controlJob(jobId, action) {
+  await queueReady;
+  const job = (await readJobs())[jobId];
+  if (!job || !publicJob(job)['can' + action]) throw new Error('This action is not available now.');
+  if (action === 'Resume') {
+    await editJobs(jobs => {
+      if (!jobs[jobId] || !publicJob(jobs[jobId]).canResume) throw new Error('This job is no longer paused.');
+      return patchJob(jobs, jobId, {status:'queued', note:'', resuming:true, queuedAt:Date.now()});
+    });
+  } else if (job.downloadId != null) {
+    if (action === 'Pause') await chrome.downloads.pause(job.downloadId);
+    else {
+      const [file] = await chrome.downloads.search({id:job.downloadId});
+      if (file?.state === 'complete') return syncBrowserJob(job.downloadId);
+      if (file?.state === 'in_progress') await chrome.downloads.cancel(job.downloadId);
+    }
+    if (action === 'Cancel') {
+      await updateDownloadJob(jobId, {status:'cancelled'});
+      const rule = downloadDnrRuleIds.get(String(job.downloadId));
+      downloadDnrRuleIds.delete(String(job.downloadId));
+      await removeDnrRule(rule);
+    } else await syncBrowserJob(job.downloadId);
+  } else if (action === 'Pause') {
+    const res = await chrome.runtime.sendMessage({type:'OFFSCREEN_PAUSE', jobId});
+    if (!res?.ok) throw new Error(res?.error || 'Stream is no longer downloading.');
+    await editJobs(jobs => jobs[jobId]?.status === 'downloading'
+      ? patchJob(jobs, jobId, {status:'paused', note:''}) : null);
+  } else {
+    const cancelled = await editJobs(jobs => {
+      if (jobs[jobId]?.status !== job.status) throw new Error('Download changed. Try again.');
+      return patchJob(jobs, jobId, {status:'cancelled'});
+    });
+    if (cancelled) measure(cancelled);
+    if (cancelled && (job.status !== 'queued' || job.resuming)) {
+      await chrome.runtime.sendMessage({type:'OFFSCREEN_CANCEL_HLS', jobId}).catch(() => {});
+      cancelNativePortJob(jobId, 'Download cancelled.');
+      await cleanupJobDnrRule(jobId);
+    }
+  }
+  await pumpQueue();
+}
+
+// On MV3 worker wake reconnect only to jobs the browser or the offscreen
+// document can actually confirm. Never restart an unknown transfer twice.
+async function restoreQueue() {
+  const { subtitleSaves } = await chrome.storage.session.get({ [STORAGE_KEYS.SIDECARS]: {} });
+  await Promise.allSettled(Object.keys(subtitleSaves).map(id => syncSidecar(Number(id))));
+  const jobs = Object.values(await readJobs());
+  for (const job of jobs) {
+    if (settled.has(job.status) || job.status === 'queued') continue;
+    if (job.downloadId != null) {
+      await syncBrowserJob(job.downloadId);
+    } else {
+      const result = await chrome.runtime.sendMessage({type:'OFFSCREEN_QUERY',jobId:job.id}).catch(() => null);
+      if (!result?.active) {
+        await cleanupJobDnrRule(job.id);
+        await updateDownloadJob(job.id, {status:'error', error:'Transfer interrupted. Start the download again.'});
+      } else if (result.paused || ['paused','preparing'].includes(job.status)) {
+        await updateDownloadJob(job.id, {status:result.paused ? 'paused' : 'downloading', externalResume:true});
+      }
+    }
+  }
+  await pumpQueue();
+}
+
+async function startDirectDownload({ url, baseFilename:filename, tabId, settings }) {
   const headers = await resolveRequestHeaders(url, typeof tabId === 'number' ? tabId : -1);
   const host = safeHostFromUrl(url);
   const ruleId =
@@ -1633,14 +2020,7 @@ async function startDirectDownload({ url, title, ext, tabId }) {
   }
 }
 
-async function startHlsDownload({ url, audioUrl = null, title, qualityLabel, tabId = -1 }) {
-  const settings = await getSettings();
-  const cleanedTitle = cleanVideoTitle(title, { pageUrl: url }) || getNameFromUrl(url);
-  const label = qualityLabel
-    ? `${cleanedTitle} (${qualityLabel})`
-    : cleanedTitle;
-  const baseFilename = sanitizeFilename(label, 'mp4', settings.subfolder);
-  const jobId = `hls_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+async function startHlsDownload({ url, audioUrl = null, baseFilename, tabId = -1, jobId, settings, companion, subtitle, exportOptions }) {
 
   let resolvedAudioUrl = audioUrl || null;
   if (!resolvedAudioUrl) {
@@ -1660,14 +2040,11 @@ async function startHlsDownload({ url, audioUrl = null, title, qualityLabel, tab
     }
   }
 
-  let companion = await checkCompanionStatus();
-  if (!companion.connected) {
-    companion = await checkCompanionStatus(true);
-  }
   const headers = await resolveRequestHeaders(url, typeof tabId === 'number' ? tabId : -1);
   await registerJobDnrRule(jobId, headers, { urls: [url, resolvedAudioUrl].filter(Boolean), allowAnyDomain: true });
 
   await updateDownloadJob(jobId, {
+    ruleId:jobDnrRuleIds.get(jobId) ?? null,
     id: jobId,
     url,
     filename: baseFilename,
@@ -1681,8 +2058,11 @@ async function startHlsDownload({ url, audioUrl = null, title, qualityLabel, tab
 
   try {
     await ensureOffscreenDocument();
-    await chrome.runtime.sendMessage({
+    const ack = await chrome.runtime.sendMessage({
+      outputFormat: settings.outputFormat,
+      subtitle,
       type: 'OFFSCREEN_DOWNLOAD_HLS',
+      ...(exportOptions ? {exportOptions} : {}),
       jobId,
       url,
       audioUrl: resolvedAudioUrl,
@@ -1690,6 +2070,7 @@ async function startHlsDownload({ url, audioUrl = null, title, qualityLabel, tab
       useNativeCompanion: Boolean(companion.connected),
       subfolder: settings.subfolder || ''
     });
+    if (!ack?.ok) throw new Error(ack?.error || 'Stream worker did not start.');
   } catch (err) {
     await cleanupJobDnrRule(jobId);
     await updateDownloadJob(jobId, {
@@ -1703,29 +2084,20 @@ async function startHlsDownload({ url, audioUrl = null, title, qualityLabel, tab
 }
 
 async function startDashDownload({
+  jobId, settings, companion, subtitle,
   url,
   videoTrackId,
   audioTrackId,
-  title,
-  qualityLabel,
+  baseFilename,
+  exportOptions,
   tabId = -1
 }) {
-  const settings = await getSettings();
-  const cleanedTitle = cleanVideoTitle(title, { pageUrl: url }) || getNameFromUrl(url);
-  const label = qualityLabel
-    ? `${cleanedTitle} (${qualityLabel})`
-    : cleanedTitle;
-  const baseFilename = sanitizeFilename(label, 'mp4', settings.subfolder);
-  const jobId = `dash_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-  let companion = await checkCompanionStatus();
-  if (!companion.connected) {
-    companion = await checkCompanionStatus(true);
-  }
   const headers = await resolveRequestHeaders(url, typeof tabId === 'number' ? tabId : -1);
   await registerJobDnrRule(jobId, headers, { urls: [url], allowAnyDomain: true });
 
   await updateDownloadJob(jobId, {
+    ruleId:jobDnrRuleIds.get(jobId) ?? null,
     id: jobId,
     url,
     filename: baseFilename,
@@ -1739,8 +2111,11 @@ async function startDashDownload({
 
   try {
     await ensureOffscreenDocument();
-    await chrome.runtime.sendMessage({
+    const ack = await chrome.runtime.sendMessage({
+      outputFormat: settings.outputFormat,
+      subtitle,
       type: 'OFFSCREEN_DOWNLOAD_DASH',
+      ...(exportOptions ? {exportOptions} : {}),
       jobId,
       url,
       videoTrackId: videoTrackId || undefined,
@@ -1749,6 +2124,7 @@ async function startDashDownload({
       useNativeCompanion: Boolean(companion.connected),
       subfolder: settings.subfolder || ''
     });
+    if (!ack?.ok) throw new Error(ack?.error || 'Stream worker did not start.');
   } catch (err) {
     await cleanupJobDnrRule(jobId);
     await updateDownloadJob(jobId, {
@@ -1761,7 +2137,7 @@ async function startDashDownload({
   return { jobId, filename: baseFilename };
 }
 
-async function startMseDownload({ tabId, frameId, streamId, title }) {
+async function startMseDownload({ tabId, frameId, streamId, jobId, settings, displayFilename }) {
   if (typeof tabId !== 'number' || tabId < 0 || !streamId) {
     return { ok: false, error: 'Invalid MSE stream target.' };
   }
@@ -1785,11 +2161,10 @@ async function startMseDownload({ tabId, frameId, streamId, title }) {
   const hasAudio = Boolean(item?.hasAudio);
   const audioContainer = hasAudio ? (/webm/i.test(audioMime) ? 'webm' : 'm4a') : undefined;
 
-  const settings = await getSettings();
-  const cleanedTitle = cleanVideoTitle(title || item?.title, { pageUrl: item?.url || '' }) || 'mse_video';
-  const leafFilename = sanitizeFilename(cleanedTitle, 'mp4', '');
-  const displayFilename = settings.subfolder ? `${settings.subfolder}/${leafFilename}` : leafFilename;
-  const jobId = `mse_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  if (settings.outputFormat === 'mkv' && !companion.supportsMkv) {
+    throw new Error('MKV needs the updated FFmpeg Companion.');
+  }
+  const leafFilename = displayFilename.split('/').pop();
 
   await updateDownloadJob(jobId, {
     id: jobId,
@@ -1808,7 +2183,8 @@ async function startMseDownload({ tabId, frameId, streamId, title }) {
     await startCompanionJob({
       jobId,
       filename: leafFilename,
-      subfolder: settings.subfolder || '',
+      outputFormat: settings.outputFormat,
+      subfolder: displayFilename.split('/').slice(0,-1).join('/'),
       videoContainer,
       hasAudio,
       audioContainer
@@ -1870,7 +2246,7 @@ chrome.runtime.onStartup.addListener(() => {
   initDevReloader().catch(() => {});
 });
 
-cleanupStaleDnrRules().catch(() => {});
+const queueReady = cleanupStaleDnrRules().then(restoreQueue).catch(() => {});
 initDevReloader().catch(() => {});
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
@@ -1961,46 +2337,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 });
 
-chrome.downloads.onChanged.addListener((delta) => {
-  if (!delta.state || (delta.state.current !== 'complete' && delta.state.current !== 'interrupted')) {
-    return;
+chrome.downloads.onChanged.addListener(delta => {
+  if (delta.state || delta.paused || delta.canResume || delta.error) {
+    queueReady.then(() => syncBrowserJob(delta.id)).catch(() => {});
   }
-
-  const directRuleId = downloadDnrRuleIds.get(String(delta.id));
-  if (directRuleId != null) {
-    downloadDnrRuleIds.delete(String(delta.id));
-    removeDnrRule(directRuleId).catch(() => {});
-  }
-
-  serializeStorageOp(async () => {
-    const data = await chrome.storage.session.get({ [STORAGE_KEYS.BLOB_MAP]: {} });
-    const blobMap = data[STORAGE_KEYS.BLOB_MAP];
-    const entry = blobMap[String(delta.id)];
-    if (!entry) return;
-
-    delete blobMap[String(delta.id)];
-    await chrome.storage.session.set({ [STORAGE_KEYS.BLOB_MAP]: blobMap });
-
-    chrome.runtime.sendMessage({
-      type: 'OFFSCREEN_REVOKE_BLOB',
-      jobId: entry.jobId,
-      blobUrl: entry.blobUrl
-    }).catch(() => {});
-
-    if (entry.jobId) {
-      const jobsData = await chrome.storage.session.get({ [STORAGE_KEYS.JOBS]: {} });
-      const jobs = jobsData[STORAGE_KEYS.JOBS];
-      if (jobs[entry.jobId]) {
-        jobs[entry.jobId] = {
-          ...jobs[entry.jobId],
-          status: delta.state.current === 'complete' ? 'completed' : 'error',
-          error: delta.state.current === 'interrupted' ? 'Browser download was interrupted.' : null,
-          updatedAt: Date.now()
-        };
-        await chrome.storage.session.set({ [STORAGE_KEYS.JOBS]: jobs });
-      }
-    }
-  }).catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -2152,12 +2492,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           checkCompanionStatus()
         ]);
         const key = String(tabId);
+        const jobs = Object.values(data[STORAGE_KEYS.JOBS] || {}).map(publicJob);
+        // downloads.onChanged doesn't emit incremental byte counts. Read
+        // them only while a popup is looking, without an onChanged loop.
+        await Promise.all(jobs.filter(j => j.kind === 'direct' && j.downloadId != null && j.status === 'downloading').map(async j => {
+          const [file] = await chrome.downloads.search({ id:j.downloadId }).catch(() => []);
+          if (file?.state === 'in_progress' && !file.paused) {
+            j.bytesDownloaded = file.bytesReceived || 0;
+            j.totalBytes = file.totalBytes || 0;
+            j.progress = browserState(file).progress;
+            Object.assign(j, measure(j));
+          } else {
+            j.speedBps = j.etaSeconds = null;
+          }
+        }));
+        for (const j of jobs) {
+          if (j.status !== 'downloading' || (j.downloadId == null && Date.now() - j.updatedAt > 5000)) {
+            j.speedBps = j.etaSeconds = null;
+          }
+        }
+        jobs.sort((a,b) => {
+          const rank = j => settled.has(j.status) ? 3 : j.status === 'queued' ? 2 :
+            ['paused','interrupted'].includes(j.status) ? 1 : 0;
+          return rank(a) - rank(b) || (settled.has(a.status) ? b.updatedAt - a.updatedAt : a.queuedAt - b.queuedAt);
+        });
+        const history = !sender.tab && settings.historyEnabled && await allowLocalHistory(tabId)
+          ? readHistoryState(await chrome.storage.local.get({downloadHistory:null})).entries : [];
         sendResponse({
+          history,
           items: data[STORAGE_KEYS.TAB_MEDIA][key] || [],
           meta: data[STORAGE_KEYS.TAB_META][key] || {},
-          jobs: Object.values(data[STORAGE_KEYS.JOBS] || {}).sort(
-            (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)
-          ),
+          jobs,
           settings,
           companion,
           extensionId: chrome.runtime.id
@@ -2287,9 +2652,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
-      case 'START_DIRECT_DOWNLOAD': {
-        const res = await startDirectDownload(message);
-        sendResponse({ ok: true, ...res });
+      case 'START_BATCH':
+      case 'START_DIRECT_DOWNLOAD':
+      case 'START_HLS_DOWNLOAD':
+      case 'START_DASH_DOWNLOAD':
+      case 'START_MSE_DOWNLOAD': {
+        sendResponse(await enqueue(message));
         return;
       }
 
@@ -2315,34 +2683,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
-      case 'START_HLS_DOWNLOAD': {
-        const res = await startHlsDownload(message);
-        sendResponse({ ok: true, ...res });
-        return;
-      }
-
-      case 'START_DASH_DOWNLOAD': {
-        const res = await startDashDownload(message);
-        sendResponse({ ok: true, ...res });
-        return;
-      }
-
-      case 'START_MSE_DOWNLOAD': {
-        const res = await startMseDownload(message);
-        sendResponse(res);
-        return;
-      }
-
+      case 'PAUSE_DOWNLOAD':
+      case 'RESUME_DOWNLOAD':
       case 'CANCEL_HLS_DOWNLOAD': {
-        await chrome.runtime.sendMessage({
-          type: 'OFFSCREEN_CANCEL_HLS',
-          jobId: message.jobId
-        }).catch(() => {});
-
-        cancelNativePortJob(message.jobId, 'Download cancelled.');
-
-        await cleanupJobDnrRule(message.jobId);
-        await updateDownloadJob(message.jobId, { status: 'cancelled' });
+        await controlJob(message.jobId, message.type === 'PAUSE_DOWNLOAD' ? 'Pause'
+          : message.type === 'RESUME_DOWNLOAD' ? 'Resume' : 'Cancel');
         sendResponse({ ok: true });
         return;
       }
@@ -2352,7 +2697,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const data = await chrome.storage.session.get({ [STORAGE_KEYS.JOBS]: {} });
           const remaining = {};
           for (const [id, job] of Object.entries(data[STORAGE_KEYS.JOBS] || {})) {
-            if (ACTIVE_JOB_STATUSES.has(job.status)) {
+            if (!settled.has(job.status)) {
               remaining[id] = job;
             }
           }
@@ -2362,21 +2707,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
+      case 'CLEAR_HISTORY': {
+        if (sender.tab) throw new Error('Use the extension popup to clear history.');
+        await serializeStorageOp(async () => {
+          const state = readHistoryState(await chrome.storage.local.get({downloadHistory:null}));
+          await chrome.storage.local.set({downloadHistory:clearedHistory(state)});
+        });
+        sendResponse({ok:true});
+        return;
+      }
       case 'SAVE_SETTINGS': {
-        const current = await getSettings();
-        const merged = { ...current, ...(message.settings || {}) };
-        const next = {
-          ...merged,
-          autoReload: merged.autoReload !== false
-        };
-        await chrome.storage.local.set({ [STORAGE_KEYS.SETTINGS]: next });
+        const next = await serializeStorageOp(async () => {
+          const current = await getSettings();
+          const updated = normalizeSettings({ ...current, ...(message.settings || {}) });
+          const changes = { [STORAGE_KEYS.SETTINGS]: updated };
+          if (current.historyEnabled && !updated.historyEnabled) {
+            const state = readHistoryState(await chrome.storage.local.get({downloadHistory:null}));
+            changes.downloadHistory = clearedHistory(state);
+          }
+          await chrome.storage.local.set(changes);
+          return updated;
+        });
+        await queueReady;
+        await pumpQueue();
         await setDevReloadEnabled(next.autoReload).catch(() => {});
         sendResponse({ ok: true, settings: next });
         return;
       }
 
       case 'COMPANION_START_JOB': {
-        await startCompanionJob(message);
+        const job = (await readJobs())[message.jobId];
+        if (!job || settled.has(job.status)) throw new Error('Download no longer active.');
+        await startCompanionJob({...message, exportOptions:job.request?.exportOptions || null});
         sendResponse({ ok: true });
         return;
       }
@@ -2400,6 +2762,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           completedSegments: message.completedSegments ?? 0,
           totalSegments: message.totalSegments ?? 0,
           bytesDownloaded: message.bytesDownloaded ?? 0,
+          totalBytes: Number.isFinite(message.totalBytes) ? message.totalBytes : 0,
           isLive: Boolean(message.isLive),
           ...(message.note ? { note: message.note } : {})
         });
@@ -2408,29 +2771,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'HLS_READY': {
+        await queueReady;
         await cleanupJobDnrRule(message.jobId);
-        const settings = await getSettings();
-        const downloadId = await chrome.downloads.download({
-          url: message.blobUrl,
-          filename: message.filename,
-          saveAs: Boolean(settings.saveAs)
-        });
-        await serializeStorageOp(async () => {
-          const data = await chrome.storage.session.get({ [STORAGE_KEYS.BLOB_MAP]: {} });
-          const blobMap = data[STORAGE_KEYS.BLOB_MAP];
-          blobMap[String(downloadId)] = {
-            jobId: message.jobId,
-            blobUrl: message.blobUrl
-          };
-          await chrome.storage.session.set({ [STORAGE_KEYS.BLOB_MAP]: blobMap });
-        });
+        const job = (await readJobs())[message.jobId];
+        if (!job || settled.has(job.status)) throw new Error('Download no longer active.');
+        let downloadId;
+        try {
+          downloadId = await chrome.downloads.download({
+            url: message.blobUrl,
+            filename: message.filename,
+            saveAs: Boolean(job.options.saveAs)
+          });
+        } catch (error) {
+          await updateDownloadJob(job.id, {status:'error', error:error?.message || 'Browser save failed.'});
+          throw error; // The offscreen owner revokes the blob on negative acknowledgement.
+        }
         await updateDownloadJob(message.jobId, {
           status: 'saving',
+          ruleId:null,
+          downloadId,
+          blobUrl: message.blobUrl,
           filename: message.filename,
           bytesDownloaded: message.byteLength,
           progress: 100,
           ...(message.note ? { note: message.note } : {})
         });
+        await syncBrowserJob(downloadId);
         sendResponse({ ok: true });
         return;
       }

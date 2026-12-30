@@ -464,8 +464,86 @@ function buildTrackSegments({
   return { initSegment, segments };
 }
 
+const MAX_SUBTITLE_TRACKS = 64;
+const MAX_SUBTITLE_SEGMENTS = 500;
+const MAX_SUBTITLE_URL_LENGTH = 4096;
+const SUBTITLE_PLAIN_MIMES = new Set([
+  'text/vtt',
+  'text/srt',
+  'text/x-srt',
+  'application/x-subrip'
+]);
+const NON_TEXT_SUBTITLE_EXTS = new Set([
+  'mp4', 'm4s', 'm4v', 'm4a', 'cmfv', 'cmfa',
+  'ts', 'mts', 'm2ts', 'aac', 'mp3', 'opus', 'ogg', 'ogv', 'webm', 'mkv', 'mov', 'avi', 'flv', 'wav', 'flac',
+  'key', 'm3u8', 'mpd', 'xml', 'ttml', 'dfxp', 'ismt',
+  'html', 'htm', 'json', 'js', 'css', 'jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'pdf', 'zip'
+]);
+
 /**
- * Parse a DASH .mpd XML manifest into structured video/audio tracks and DRM metadata.
+ * Validate that a resolved subtitle URL is a safe HTTP(S) URL.
+ * @param {string|null|undefined} rawUrl
+ * @returns {string|null}
+ */
+function resolveSafeSubtitleUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (/[\u0000-\u001f]/.test(parsed.href) || parsed.href.length > MAX_SUBTITLE_URL_LENGTH) {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extract the lowercased pathname extension from an HTTP(S) URL without the leading dot.
+ * @param {string} urlStr
+ * @returns {string}
+ */
+function getSubtitleUrlExt(urlStr) {
+  try {
+    const pathname = new URL(urlStr).pathname;
+    const base = pathname.slice(pathname.lastIndexOf('/') + 1);
+    const dot = base.lastIndexOf('.');
+    return dot > 0 ? base.slice(dot + 1).toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Extract subtitle role metadata (`kind` and `forced`) from DASH `<Role>` elements.
+ * @param {object} adapt
+ * @param {object} rep
+ * @returns {{ kind: 'subtitles'|'captions'|'', forced: boolean }}
+ */
+function parseSubtitleRole(adapt, rep) {
+  const roles = getChildren(adapt, 'Role').concat(getChildren(rep, 'Role'));
+  let kind = '';
+  let forced = false;
+  for (const role of roles) {
+    const value = (role.attrs?.value || '').trim().toLowerCase();
+    if (value === 'caption' || value === 'captions') {
+      kind = 'captions';
+    } else if (value === 'forced-subtitle') {
+      if (!kind) kind = 'subtitles';
+      forced = true;
+    } else if (value === 'subtitle' || value === 'subtitles' || value === 'main') {
+      if (!kind) kind = 'subtitles';
+    }
+  }
+  return { kind, forced };
+}
+
+/**
+ * Parse a DASH .mpd XML manifest into structured video/audio/subtitle tracks and DRM metadata.
  * @param {string} xmlText
  * @param {string} baseUrl
  * @returns {{
@@ -475,7 +553,8 @@ function buildTrackSegments({
  *   drmSchemes: string[],
  *   totalDuration: number,
  *   videoTracks: Array,
- *   audioTracks: Array
+ *   audioTracks: Array,
+ *   subtitleTracks: Array
  * }}
  */
 export function parseMpd(xmlText, baseUrl) {
@@ -488,7 +567,8 @@ export function parseMpd(xmlText, baseUrl) {
       drmSchemes: [],
       totalDuration: 0,
       videoTracks: [],
-      audioTracks: []
+      audioTracks: [],
+      subtitleTracks: []
     };
   }
 
@@ -498,6 +578,8 @@ export function parseMpd(xmlText, baseUrl) {
 
   const videoTracks = [];
   const audioTracks = [];
+  const subtitleTracks = [];
+  const seenSubtitleKeys = new Set();
   const allDrmSchemes = new Set();
   let anyDrmProtected = false;
   let accumulatedPeriodDuration = 0;
@@ -547,6 +629,124 @@ export function parseMpd(xmlText, baseUrl) {
           (adaptContentType === 'audio' || mimeType.startsWith('audio/'));
 
         if (!isVideo && !isAudio) {
+          if (subtitleTracks.length >= MAX_SUBTITLE_TRACKS) continue;
+
+          const baseMime = mimeType.split(';')[0].trim();
+          const codecsLower = codecs.toLowerCase();
+          if (
+            baseMime === 'application/mp4' ||
+            baseMime === 'application/ttml+xml' ||
+            baseMime === 'text/xml' ||
+            baseMime === 'application/xml' ||
+            /(?:wvtt|stpp|ttml|dfxp)/.test(codecsLower)
+          ) {
+            continue;
+          }
+
+          const isTextCandidate =
+            SUBTITLE_PLAIN_MIMES.has(baseMime) ||
+            adaptContentType === 'text' ||
+            baseMime.startsWith('text/');
+          if (!isTextCandidate) continue;
+
+          const repCp = adaptCp.concat(getChildren(rep, 'ContentProtection'));
+          const cpResult = inspectContentProtection(repCp);
+          if (cpResult.drmProtected) continue;
+
+          const repSegTemplate = getChild(rep, 'SegmentTemplate');
+          const repSegList = getChild(rep, 'SegmentList');
+          const hasOwnSubSegments = Boolean(adaptSegTemplate || repSegTemplate || adaptSegList || repSegList);
+          const hasExplicitBaseUrl = Boolean(getChild(rep, 'BaseURL') || getChild(adapt, 'BaseURL'));
+
+          const lang = (rep.attrs.lang || adaptLang || '').trim();
+          const labelEl = getChild(rep, 'Label') || getChild(adapt, 'Label');
+          const { kind, forced } = parseSubtitleRole(adapt, rep);
+          const label = (
+            (labelEl && labelEl.text ? labelEl.text : '') ||
+            rep.attrs.label ||
+            adapt.attrs.label ||
+            lang ||
+            (kind === 'captions' ? 'Captions' : 'Subtitles')
+          ).trim();
+
+          let primaryUrl = null;
+          let extraSegments = null;
+          let isSrt = baseMime === 'text/srt' || baseMime === 'text/x-srt' || baseMime === 'application/x-subrip';
+
+          if (hasOwnSubSegments) {
+            if (isLive) continue;
+            const subTemplate = mergeSegmentNodes([adaptSegTemplate, repSegTemplate]);
+            const subList = mergeSegmentNodes([adaptSegList, repSegList]);
+            const { initSegment: subInit, segments: subSegs } = buildTrackSegments({
+              repId: rep.attrs.id || `sub_${subtitleTracks.length}`,
+              bandwidth,
+              repBaseUrl,
+              periodDuration,
+              segmentTemplate: subTemplate,
+              segmentList: subList,
+              segmentBase: null
+            });
+            if (subInit || subSegs.length === 0 || subSegs.length > MAX_SUBTITLE_SEGMENTS) continue;
+
+            const cleanSegs = [];
+            let allValid = true;
+            let allSrtExt = true;
+            let allPlainExt = true;
+            for (const seg of subSegs) {
+              if (seg.byteRange) {
+                allValid = false;
+                break;
+              }
+              const safeSegUrl = resolveSafeSubtitleUrl(seg.uri);
+              if (!safeSegUrl) {
+                allValid = false;
+                break;
+              }
+              const segExt = getSubtitleUrlExt(safeSegUrl);
+              if (NON_TEXT_SUBTITLE_EXTS.has(segExt)) {
+                allValid = false;
+                break;
+              }
+              if (segExt !== 'srt') allSrtExt = false;
+              if (segExt !== 'vtt' && segExt !== 'srt') allPlainExt = false;
+              cleanSegs.push({ uri: safeSegUrl, duration: seg.duration || 0 });
+            }
+            if (!allValid) continue;
+            if (!SUBTITLE_PLAIN_MIMES.has(baseMime) && !allPlainExt) continue;
+            if (allSrtExt && cleanSegs.length > 0) isSrt = true;
+
+            primaryUrl = cleanSegs[0].uri;
+            if (cleanSegs.length > 1) {
+              extraSegments = cleanSegs;
+            }
+          } else if (hasExplicitBaseUrl) {
+            const safeUrl = resolveSafeSubtitleUrl(repBaseUrl);
+            if (!safeUrl) continue;
+            const ext = getSubtitleUrlExt(safeUrl);
+            if (NON_TEXT_SUBTITLE_EXTS.has(ext)) continue;
+            if (!SUBTITLE_PLAIN_MIMES.has(baseMime) && ext !== 'vtt' && ext !== 'srt') continue;
+            if (ext === 'srt') isSrt = true;
+            primaryUrl = safeUrl;
+          } else {
+            continue;
+          }
+
+          const dedupeKey = extraSegments ? `${primaryUrl}|${extraSegments.length}` : primaryUrl;
+          if (seenSubtitleKeys.has(dedupeKey)) continue;
+          seenSubtitleKeys.add(dedupeKey);
+
+          const subId = rep.attrs.id || `dash_sub_${subtitleTracks.length}`;
+          subtitleTracks.push({
+            id: subId,
+            lang,
+            label,
+            url: primaryUrl,
+            format: isSrt ? 'srt' : 'vtt',
+            mimeType: baseMime || (isSrt ? 'application/x-subrip' : 'text/vtt'),
+            ...(kind ? { kind } : {}),
+            ...(forced ? { forced: true } : {}),
+            ...(extraSegments ? { segments: extraSegments } : {})
+          });
           continue;
         }
 
@@ -624,6 +824,7 @@ export function parseMpd(xmlText, baseUrl) {
     drmSchemes: Array.from(allDrmSchemes),
     totalDuration,
     videoTracks,
-    audioTracks
+    audioTracks,
+    subtitleTracks
   };
 }
