@@ -19,12 +19,19 @@ export function validateExport(input) {
   if (![null, 'm4a', 'mp3'].includes(audioFormat)) throw new Error('Select MP3 or M4A for audio.');
   let trim = null;
   if (input.trim != null) {
-    const { start, end, mode } = input.trim;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start ||
-        end > 604800 || !['fast', 'precise'].includes(mode)) {
+    if (typeof input.trim !== 'object' || Array.isArray(input.trim)) {
+      throw new Error('Choose a valid clip start, end and trim mode.');
+    }
+    const { start, end: rawEnd, mode, autoSkipIntro } = input.trim;
+    const end = rawEnd == null ? null : rawEnd;
+    if (!['fast', 'precise'].includes(mode) ||
+        (end === null
+          ? (!Number.isFinite(start) || start <= 0 || start > 604800)
+          : (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > 604800))) {
       throw new Error('Choose a valid clip start, end and trim mode.');
     }
     trim = { start, end, mode };
+    if (autoSkipIntro) trim.autoSkipIntro = true;
   }
   return audioFormat || trim ? { audioFormat, trim } : null;
 }
@@ -40,7 +47,8 @@ export function makeOutputName({title, site, quality, language, ext, settings = 
   if (manual && (unsafe.test(manual) || reserved.test(manual) || manual.length > 100 || /[. ]$/.test(manual))) {
     throw new Error('Choose a filename up to 100 characters, without a path or reserved characters.');
   }
-  const type = exportOptions?.audioFormat ? 'Audio' : exportOptions?.trim ? 'Clips' : 'Videos';
+  const isManualClip = Boolean(exportOptions?.trim && !exportOptions.trim.autoSkipIntro);
+  const type = exportOptions?.audioFormat ? 'Audio' : isManualClip ? 'Clips' : 'Videos';
   const siteName = String(site || '').toLowerCase().replace(/[^a-z0-9.-]/g, '-')
     .replace(/^\.+|\.+$/g, '').slice(0,64).replace(/\.+$/, '') || 'Unknown';
   const values = { title:title || 'Video', site:reserved.test(siteName) ? '_' + siteName : siteName,
@@ -48,7 +56,11 @@ export function makeOutputName({title, site, quality, language, ext, settings = 
   const pattern = normalizeTemplate(settings.filenameTemplate);
   let stem = manual || (pattern ? pattern.replace(placeholders, (_,key) => values[key])
     : values.title + (quality && !exportOptions?.audioFormat ? ' (' + quality + ')' : ''));
-  if (!manual && exportOptions?.trim) stem += ' [' + exportOptions.trim.start + '-' + exportOptions.trim.end + 's]';
+  if (!manual && isManualClip) {
+    stem += exportOptions.trim.end == null
+      ? ' [from ' + exportOptions.trim.start + 's]'
+      : ' [' + exportOptions.trim.start + '-' + exportOptions.trim.end + 's]';
+  }
   const group = ['site','date','type'].includes(settings.organizeBy) ? values[settings.organizeBy] : '';
   const subfolder = [settings.subfolder,group].filter(Boolean).join('/');
   if (subfolder && (subfolder.length > 120 || subfolder.split('/').some(part =>

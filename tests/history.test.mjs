@@ -32,3 +32,13 @@ test('history is bounded, includes only completed file metadata, old in-flight j
   const cleared = clearedHistory(state);
   assert.deepEqual(nextHistory(cleared,job).entries,[]);
 });
+
+test('history keys distinguish autoSkipIntro open-ended trims from uncut and manual clips', async () => {
+  const r = { url: 'https://media.test/file.mp4?version=42', type: 'START_HLS_DOWNLOAD' };
+  const uncut = await historyKey(r, defaults);
+  const autoSkip = await historyKey({ ...r, exportOptions: { audioFormat: null, trim: { start: 15, end: null, mode: 'fast', autoSkipIntro: true } } }, defaults);
+  const manualOpen = await historyKey({ ...r, exportOptions: { audioFormat: null, trim: { start: 15, end: null, mode: 'fast' } } }, defaults);
+  assert.notEqual(autoSkip, uncut);
+  assert.notEqual(manualOpen, uncut);
+  assert.notEqual(autoSkip, manualOpen);
+});

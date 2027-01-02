@@ -1,4 +1,5 @@
 import { makeOutputName } from '../background/organize.js';
+import { getHostnameFromUrl, parseHiddenDomains } from './library.js';
 
 const MAX_TRIM_SECONDS = 604800;
 const BCP47_REGEX = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
@@ -84,7 +85,34 @@ function getPreviewExt({ item, settings, companion, audioFormat, trim }) {
   return settings?.outputFormat === 'mkv' && companion?.connected ? 'mkv' : 'mp4';
 }
 
-function buildTrimState(startRaw, endRaw, modeRaw, canTrim) {
+function hostMatchesSkipDomain(host, domain) {
+  if (!host || !domain) return false;
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function getNormalizedItemHost(item) {
+  const candidates = [item?.pageUrl, item?.referrer, item?.referer, item?.url];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const host = getHostnameFromUrl(String(candidate));
+    if (host) return host;
+  }
+  return '';
+}
+
+function doesGlobalSkipIntroApply(item, settings) {
+  const sec = Number(settings?.skipIntroSec);
+  if (!(Number.isFinite(sec) && sec > 0)) return false;
+  if (item?.isLive) return false;
+  if (item?.kind === 'mse' || item?.type === 'mse') return false;
+  const domains = parseHiddenDomains(settings?.skipIntroDomains);
+  if (domains.length === 0) return true;
+  const host = getNormalizedItemHost(item);
+  if (!host) return false;
+  return domains.some((domain) => hostMatchesSkipDomain(host, domain));
+}
+
+function buildTrimState(startRaw, endRaw, modeRaw, { canTrim, canOpenEndTrim, connected }) {
   if (!canTrim) {
     return { ok: true, trim: null };
   }
@@ -93,11 +121,33 @@ function buildTrimState(startRaw, endRaw, modeRaw, canTrim) {
   if (startParsed.empty && endParsed.empty) {
     return { ok: true, trim: null };
   }
-  if (startParsed.empty || endParsed.empty) {
-    return { ok: false, error: 'Enter both clip start and end times, or leave both blank.' };
+  if (startParsed.empty && !endParsed.empty) {
+    return { ok: false, error: 'Enter a clip start time, or leave both blank.' };
   }
   if (!startParsed.ok) {
     return { ok: false, error: `Clip start: ${startParsed.error}` };
+  }
+  const mode = modeRaw === 'precise' ? 'precise' : 'fast';
+  if (endParsed.empty) {
+    if (startParsed.seconds <= 0) {
+      return { ok: false, error: 'Clip start must be greater than 0 when clip end is blank.' };
+    }
+    if (!canOpenEndTrim) {
+      return {
+        ok: false,
+        error: connected
+          ? 'Update FFmpeg Companion to support open-ended clipping (blank clip end).'
+          : 'Connect FFmpeg Companion to support open-ended clipping (blank clip end).'
+      };
+    }
+    return {
+      ok: true,
+      trim: {
+        start: startParsed.seconds,
+        end: null,
+        mode
+      }
+    };
   }
   if (!endParsed.ok) {
     return { ok: false, error: `Clip end: ${endParsed.error}` };
@@ -105,7 +155,6 @@ function buildTrimState(startRaw, endRaw, modeRaw, canTrim) {
   if (endParsed.seconds <= startParsed.seconds) {
     return { ok: false, error: 'Clip end time must be after start time.' };
   }
-  const mode = modeRaw === 'precise' ? 'precise' : 'fast';
   return {
     ok: true,
     trim: {
@@ -182,18 +231,30 @@ function createSelectOption(doc, value, text) {
   return opt;
 }
 
-function getCapabilityNote({ connected, canAudioExport, canTrim }) {
+function getCapabilityNote({ connected, canAudioExport, canTrim, canOpenEndTrim, skipIntroApplies }) {
   if (!connected) {
+    if (skipIntroApplies) {
+      return 'FFmpeg Companion disconnected — skip intro requires the Companion; custom filename still works, or set Intro skip to Off for this download.';
+    }
     return 'FFmpeg Companion disconnected — custom filename still works; connect it for audio-only export and clipping.';
   }
   if (!canAudioExport && !canTrim) {
-    return 'Update FFmpeg Companion to enable audio-only export and clipping. Custom filename still works.';
+    return skipIntroApplies
+      ? 'Update FFmpeg Companion to enable audio-only export, clipping, and skip intro. Custom filename still works.'
+      : 'Update FFmpeg Companion to enable audio-only export and clipping. Custom filename still works.';
   }
   if (!canAudioExport) {
     return 'Update FFmpeg Companion to enable MP3/M4A audio-only export.';
   }
   if (!canTrim) {
-    return 'Update FFmpeg Companion to enable video clipping.';
+    return skipIntroApplies
+      ? 'Update FFmpeg Companion to enable video clipping and skip intro.'
+      : 'Update FFmpeg Companion to enable video clipping.';
+  }
+  if (!canOpenEndTrim) {
+    return skipIntroApplies
+      ? 'Update FFmpeg Companion to enable open-ended clipping and global skip intro, or set Intro skip to Off for this download.'
+      : 'Update FFmpeg Companion to enable open-ended clipping (blank clip end).';
   }
   return '';
 }
@@ -223,6 +284,10 @@ export function createExportPanel({
   const connected = Boolean(safeCompanion.connected);
   const canAudioExport = Boolean(connected && safeCompanion.supportsAudioExport);
   const canTrim = Boolean(connected && safeCompanion.supportsTrim);
+  const canOpenEndTrim = Boolean(connected && safeCompanion.supportsOpenEndTrim);
+  const globalSkipIntroApplies = doesGlobalSkipIntroApply(item, safeSettings);
+  const globalSkipSec = Number(safeSettings.skipIntroSec);
+  const globalSkipMode = safeSettings.skipIntroMode === 'precise' ? 'precise' : 'fast';
   const panelPrefix = `export-panel-${++nextPanelId}`;
   const displayTitle = String(title || item?.title || 'Video');
   const site = getSiteHostname(item);
@@ -282,7 +347,7 @@ export function createExportPanel({
   const endInput = doc.createElement('input');
   endInput.type = 'text';
   endInput.className = 'field-control variant-select';
-  endInput.placeholder = '45, 2:15, or 0:02:15';
+  endInput.placeholder = 'optional (to end)';
   endInput.setAttribute('aria-label', `${displayTitle} clip end time`);
   endInput.disabled = !canTrim;
   if (!canTrim) {
@@ -301,12 +366,33 @@ export function createExportPanel({
   modeSelect.disabled = !canTrim;
   root.appendChild(createRow(doc, 'Cut mode', modeSelect, `${panelPrefix}-mode`));
 
+  let introSkipSelect = null;
+  if (globalSkipIntroApplies) {
+    introSkipSelect = doc.createElement('select');
+    introSkipSelect.className = 'field-control variant-select';
+    introSkipSelect.dataset.field = 'intro-skip';
+    introSkipSelect.setAttribute('data-field', 'intro-skip');
+    introSkipSelect.setAttribute('aria-label', `${displayTitle} intro skip override`);
+    introSkipSelect.appendChild(
+      createSelectOption(doc, 'global', `Global default (skip ${globalSkipSec}s, ${globalSkipMode})`)
+    );
+    introSkipSelect.appendChild(createSelectOption(doc, 'off', 'Off for this download'));
+    introSkipSelect.value = 'global';
+    root.appendChild(createRow(doc, 'Intro skip', introSkipSelect, `${panelPrefix}-intro-skip`));
+  }
+
   const previewNote = doc.createElement('p');
   previewNote.className = 'variant-note is-muted';
   previewNote.setAttribute('aria-live', 'polite');
   root.appendChild(previewNote);
 
-  const capabilityText = getCapabilityNote({ connected, canAudioExport, canTrim });
+  const capabilityText = getCapabilityNote({
+    connected,
+    canAudioExport,
+    canTrim,
+    canOpenEndTrim,
+    skipIntroApplies: globalSkipIntroApplies
+  });
   if (capabilityText) {
     const capNote = doc.createElement('p');
     capNote.className = 'variant-note';
@@ -333,20 +419,52 @@ export function createExportPanel({
       ? formatSelect.value
       : null;
     const langState = validateAudioLanguage(audioLangInput?.value ?? '', isStream);
-    const trimState = buildTrimState(startInput.value, endInput.value, modeSelect.value, canTrim);
+    const hasManualClipInput = canTrim && (
+      Boolean(String(startInput.value ?? '').trim()) ||
+      Boolean(String(endInput.value ?? '').trim())
+    );
+    const trimState = buildTrimState(startInput.value, endInput.value, modeSelect.value, {
+      canTrim,
+      canOpenEndTrim,
+      connected
+    });
 
-    modeSelect.disabled = !canTrim || (!String(startInput.value ?? '').trim() && !String(endInput.value ?? '').trim());
+    modeSelect.disabled = !canTrim || !hasManualClipInput;
 
-    const trim = trimState.ok ? trimState.trim : null;
-    const exportOptions = audioFormat || trim ? { audioFormat, trim } : null;
+    if (introSkipSelect) {
+      introSkipSelect.disabled = hasManualClipInput;
+      introSkipSelect.title = hasManualClipInput
+        ? 'Manual clip overrides global intro skip.'
+        : '';
+    }
+
+    const skipIntroOverride = globalSkipIntroApplies && !hasManualClipInput && introSkipSelect?.value === 'off'
+      ? 'off'
+      : '';
+    const autoSkipActive = globalSkipIntroApplies && !hasManualClipInput && skipIntroOverride !== 'off';
+
+    const manualTrim = trimState.ok ? trimState.trim : null;
+    const exportOptions = audioFormat || manualTrim ? { audioFormat, trim: manualTrim } : null;
+    const effectiveTrim = manualTrim || (autoSkipActive
+      ? { start: globalSkipSec, end: null, mode: globalSkipMode, autoSkipIntro: true }
+      : null);
+    const previewExportOptions = audioFormat || effectiveTrim
+      ? { audioFormat, trim: effectiveTrim }
+      : null;
+    const submitBlockedByCap = autoSkipActive && !canOpenEndTrim;
 
     if (!langState.ok) {
       return {
         valid: false,
+        canSubmit: false,
         error: langState.error,
         filenameOverride,
         audioLanguage: '',
         exportOptions,
+        previewExportOptions,
+        skipIntroOverride,
+        autoSkipActive,
+        hasManualClipInput,
         previewPath: ''
       };
     }
@@ -354,10 +472,15 @@ export function createExportPanel({
     if (!trimState.ok) {
       return {
         valid: false,
+        canSubmit: false,
         error: trimState.error,
         filenameOverride,
         audioLanguage: langState.value,
         exportOptions,
+        previewExportOptions,
+        skipIntroOverride,
+        autoSkipActive,
+        hasManualClipInput,
         previewPath: ''
       };
     }
@@ -367,7 +490,7 @@ export function createExportPanel({
       settings: safeSettings,
       companion: safeCompanion,
       audioFormat,
-      trim
+      trim: effectiveTrim
     });
     const effectiveLanguage = isStream ? (langState.value || safeSettings.audioLanguage || '') : '';
     const isEstimate = isStream || (templateUsesQuality(safeSettings) && !getKnownItemQuality(item));
@@ -381,24 +504,34 @@ export function createExportPanel({
         ext: previewExt,
         settings: safeSettings,
         filenameOverride: filenameOverride || undefined,
-        exportOptions: exportOptions || undefined
+        exportOptions: previewExportOptions || undefined
       });
       return {
         valid: true,
+        canSubmit: !submitBlockedByCap,
         error: '',
         filenameOverride,
         audioLanguage: langState.value,
         exportOptions,
+        previewExportOptions,
+        skipIntroOverride,
+        autoSkipActive,
+        hasManualClipInput,
         previewPath,
         isEstimate
       };
     } catch (err) {
       return {
         valid: false,
+        canSubmit: false,
         error: err?.message || 'Invalid filename or folder settings.',
         filenameOverride,
         audioLanguage: langState.value,
         exportOptions,
+        previewExportOptions,
+        skipIntroOverride,
+        autoSkipActive,
+        hasManualClipInput,
         previewPath: '',
         isEstimate: false
       };
@@ -407,7 +540,7 @@ export function createExportPanel({
 
   const syncUi = () => {
     const state = evaluateState();
-    const processingActive = Boolean(state.exportOptions);
+    const processingActive = Boolean(state.previewExportOptions);
 
     if (state.valid) {
       previewNote.className = 'variant-note is-muted';
@@ -419,7 +552,17 @@ export function createExportPanel({
       previewNote.textContent = state.error;
     }
 
-    if (processingActive) {
+    if (state.autoSkipActive && !canOpenEndTrim) {
+      honestyNote.textContent = connected
+        ? `Global intro skip (${globalSkipSec}s, ${globalSkipMode}) requires updated FFmpeg Companion support. Update it or set Intro skip to Off for this download.`
+        : `Global intro skip (${globalSkipSec}s, ${globalSkipMode}) requires the FFmpeg Companion. Connect it or set Intro skip to Off for this download.`;
+    } else if (state.hasManualClipInput && globalSkipIntroApplies) {
+      honestyNote.textContent =
+        `Manual clip overrides global intro skip (${globalSkipSec}s). Full source may be fetched before processing. Fast cuts may align to keyframes. Subtitles are not included on clips or audio.`;
+    } else if (state.autoSkipActive) {
+      honestyNote.textContent =
+        `Global intro skip (${globalSkipSec}s, ${globalSkipMode}) applies. Full source may be fetched before processing. Fast cuts may align to keyframes. Subtitles are not included.`;
+    } else if (processingActive) {
       honestyNote.textContent =
         'Full source may be fetched before processing. Fast cuts may align to keyframes. Subtitles are not included on clips or audio.';
     } else if (canAudioExport || canTrim) {
@@ -432,7 +575,7 @@ export function createExportPanel({
 
     if (!isSubmitting) {
       submitBtn.textContent = getSubmitLabel(state.exportOptions);
-      submitBtn.disabled = !state.valid;
+      submitBtn.disabled = !state.canSubmit;
     } else {
       submitBtn.disabled = true;
     }
@@ -456,12 +599,15 @@ export function createExportPanel({
   endInput.addEventListener('input', onFieldChange);
   endInput.addEventListener('change', onFieldChange);
   modeSelect.addEventListener('change', onFieldChange);
+  if (introSkipSelect) {
+    introSkipSelect.addEventListener('change', onFieldChange);
+  }
 
   submitBtn.addEventListener('click', async () => {
     if (isSubmitting) return;
     const state = syncUi();
-    if (!state.valid) {
-      notify(state.error);
+    if (!state.canSubmit) {
+      notify(state.error || 'Connect or update FFmpeg Companion, or set Intro skip to Off for this download.');
       return;
     }
 
@@ -484,6 +630,9 @@ export function createExportPanel({
     }
     if (state.exportOptions) {
       payload.exportOptions = state.exportOptions;
+    }
+    if (state.skipIntroOverride === 'off') {
+      payload.skipIntroOverride = 'off';
     }
 
     isSubmitting = true;

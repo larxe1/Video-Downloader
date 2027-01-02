@@ -421,7 +421,7 @@ test('integrated local audio clip streams bytes through the offscreen job and co
     const onMessage = event();
     return {onMessage,onDisconnect:event(),disconnect(){},postMessage(msg) {
       native.push(msg);
-      const answer = {ping:{type:'pong',supportsAudioExport:true,supportsTrim:true},
+      const answer = {ping:{type:'pong',supportsAudioExport:true,supportsTrim:true,supportsOpenEndTrim:true},
         start_job:{type:'job_started'}, write_chunk:{type:'chunk_ack',seq:msg.seq},
         finish_job:{type:'job_done',filename:'My clip.m4a',byteLength:4}}[msg.type];
       if (answer) queueMicrotask(()=>onMessage.fire({ok:true,...answer}));
@@ -512,4 +512,294 @@ test('real FFmpeg pipeline: streamed direct audio clip and precise video use the
     assert.ok(Math.abs(Number(parsed.format.duration)-1.5)<0.3,'Clip duration was '+parsed.format.duration);
   }
   assert.equal(files.size,0);
+});
+
+test('global skipIntro precedence, live/short/override warnings, companion guards, and warning merge', async t => {
+  const mediaItem = { ...video(1), kind: 'direct', pageUrl: 'https://www.school.test/lesson', duration: 60 };
+  const liveItem = { ...video(2), kind: 'direct', pageUrl: 'https://www.school.test/live', isLive: true };
+  const shortItem = { ...video(3), kind: 'direct', pageUrl: 'https://www.school.test/short', duration: 8 };
+  const otherDomain = { type: 'START_DIRECT_DOWNLOAD', url: 'https://other.test/4.mp4', ext: 'mp4', title: 'Other', tabId: 3, kind: 'direct', pageUrl: 'https://other.test/page', duration: 60 };
+  const mseItem = { kind: 'mse', streamId: 'mse-1', frameId: 0, pageUrl: 'https://www.school.test/mse', title: 'MSE Vid', url: 'https://www.school.test/mse' };
+
+  const { send, job, files } = await fixture(
+    t,
+    { maxConcurrent: 4, skipIntroSec: 15, skipIntroMode: 'precise', skipIntroDomains: ['school.test'], organizeBy: 'type', subtitleMode: 'embed' },
+    { tabMedia: { 3: [mediaItem, liveItem, shortItem, otherDomain, mseItem] } }
+  );
+  const runtime = chrome.runtime;
+  const offscreen = event();
+  runtime.onMessage = offscreen;
+  await import('../offscreen/offscreen.js?skip-intro-guards');
+  runtime.sendMessage = async message => message.type.startsWith('OFFSCREEN_')
+    ? new Promise(resolve => offscreen.fire(message, {}, resolve))
+    : send(message.type, message);
+  globalThis.fetch = async () => new Response('data', { headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4' } });
+
+  // 1. Offline companion fails autoSkipIntro with exact message
+  const offlineAuto = await send('START_DIRECT_DOWNLOAD', video(1));
+  await until(() => job(offlineAuto.jobId).status === 'error');
+  assert.equal(
+    job(offlineAuto.jobId).error,
+    'Skip intro requires the FFmpeg Companion. Start or install the Companion, or set Skip intro to 0s.'
+  );
+
+  // 2. Offline companion fails manual open-ended trim with exact message
+  const offlineManual = await send('START_DIRECT_DOWNLOAD', {
+    ...video(1),
+    exportOptions: { audioFormat: null, trim: { start: 5, end: null, mode: 'fast' } }
+  });
+  await until(() => job(offlineManual.jobId).status === 'error');
+  assert.equal(job(offlineManual.jobId).error, 'Open-ended trimming requires the FFmpeg Companion.');
+
+  // 3. Domain mismatch bypasses skip-intro and downloads directly
+  const other = await send('START_DIRECT_DOWNLOAD', { type: 'START_DIRECT_DOWNLOAD', url: otherDomain.url, ext: 'mp4', title: 'Other' });
+  await until(() => job(other.jobId).status === 'downloading');
+  assert.equal(files.size, 1);
+
+  // 4. Per-video skipIntroOverride: 'off' bypasses skip-intro
+  const overridden = await send('START_DIRECT_DOWNLOAD', { ...video(1), skipIntroOverride: 'off' });
+  await until(() => job(overridden.jobId).status === 'downloading');
+  assert.equal(files.size, 2);
+
+  // 5. Live stream does not inject trim and preserves initialWarning
+  const live = await send('START_DIRECT_DOWNLOAD', video(2));
+  await until(() => job(live.jobId).status === 'downloading');
+  assert.match(job(live.jobId).warning, /Skip intro is not applied to live streams\./);
+
+  // 6. Known short duration does not inject trim and preserves exact uncut warning
+  const shortJob = await send('START_DIRECT_DOWNLOAD', video(3));
+  await until(() => job(shortJob.jobId).status === 'downloading');
+  assert.match(job(shortJob.jobId).warning, /Skipped intro cut \(15s\) because video is only 8s long; saved uncut\./);
+
+  // 7. Outdated companion (supportsOpenEndTrim: false) fails with exact message
+  const outdated = await fixture(
+    t,
+    { skipIntroSec: 15, skipIntroMode: 'precise', skipIntroDomains: ['school.test'], organizeBy: 'type' },
+    { tabMedia: { 3: [mediaItem] } }
+  );
+  chrome.runtime.connectNative = () => {
+    const onMessage = event();
+    return {
+      onMessage, onDisconnect: event(), disconnect() {},
+      postMessage(msg) {
+        if (msg.type === 'ping') {
+          queueMicrotask(() => onMessage.fire({
+            ok: true, type: 'pong', supportsMkv: true, supportsSubtitles: true,
+            supportsAudioExport: true, supportsTrim: true, supportsOpenEndTrim: false
+          }));
+        }
+      }
+    };
+  };
+  const oldAuto = await outdated.send('START_DIRECT_DOWNLOAD', video(1));
+  await until(() => outdated.job(oldAuto.jobId).status === 'error');
+  assert.equal(
+    outdated.job(oldAuto.jobId).error,
+    'Skip intro needs the updated FFmpeg Companion. Re-run install-companion.bat or set Skip intro to 0s.'
+  );
+
+  // 8. Updated companion: autoSkipIntro keeps Videos/ folder, omits [...], sets subtitle warning, merges job_done warnings
+  const updated = await fixture(
+    t,
+    { skipIntroSec: 15, skipIntroMode: 'precise', skipIntroDomains: ['school.test'], organizeBy: 'type', subtitleMode: 'embed' },
+    { tabMedia: { 3: [mediaItem, mseItem] } }
+  );
+  const upRuntime = chrome.runtime;
+  const upOffscreen = event();
+  upRuntime.onMessage = upOffscreen;
+  await import('../offscreen/offscreen.js?skip-intro-updated');
+  upRuntime.sendMessage = async message => message.type.startsWith('OFFSCREEN_')
+    ? new Promise(resolve => upOffscreen.fire(message, {}, resolve))
+    : updated.send(message.type, message);
+  globalThis.fetch = async () => new Response('data', { headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4' } });
+  let doneWarnings = ['Skipped intro cut (15s) because video is only 10s long; saved uncut.'];
+  const native = [];
+  upRuntime.connectNative = () => {
+    const onMessage = event();
+    return {
+      onMessage, onDisconnect: event(), disconnect() {},
+      postMessage(msg) {
+        native.push(msg);
+        const answer = {
+          ping: { type: 'pong', supportsMkv: true, supportsSubtitles: true, supportsAudioExport: true, supportsTrim: true, supportsOpenEndTrim: true },
+          start_job: { type: 'job_started' },
+          write_chunk: { type: 'chunk_ack', seq: msg.seq },
+          finish_job: { type: 'job_done', filename: 'Class 1.mp4', byteLength: 4, warnings: doneWarnings }
+        }[msg.type];
+        if (answer) queueMicrotask(() => onMessage.fire({ ok: true, ...answer }));
+      }
+    };
+  };
+  const autoOk = await updated.send('START_DIRECT_DOWNLOAD', video(1));
+  await until(() => updated.job(autoOk.jobId).status === 'completed');
+  const startMsg = native.find(m => m.type === 'start_job');
+  assert.equal(startMsg.subfolder, 'FreeVideoDownloader/Videos');
+  assert.equal(startMsg.filename, 'Class 1.mp4');
+  assert.deepEqual(startMsg.exportOptions, {
+    audioFormat: null,
+    trim: { start: 15, end: null, mode: 'precise', autoSkipIntro: true }
+  });
+  assert.match(updated.job(autoOk.jobId).warning, /Intro skip does not include subtitles\./);
+  assert.match(updated.job(autoOk.jobId).warning, /Skipped intro cut \(15s\) because video is only 10s long; saved uncut\./);
+  assert.match(updated.job(autoOk.jobId).note, /Faststart MP4 \(FFmpeg\)/);
+
+  // 9. MSE stream gets initialWarning without injecting trim
+  const mseJob = await updated.send('START_MSE_DOWNLOAD', { streamId: 'mse-1', frameId: 0, title: 'MSE Vid' });
+  await until(() => Boolean(updated.job(mseJob.jobId)?.warning));
+  assert.match(updated.job(mseJob.jobId).warning, /Skip intro is not supported for MSE streams; saved uncut\./);
+  assert.equal(updated.job(mseJob.jobId).request.exportOptions, null);
+
+  // 10. Manual trim overrides global skip-intro (uses Clips/ + suffix)
+  doneWarnings = [];
+  const manualClip = await updated.send('START_DIRECT_DOWNLOAD', {
+    ...video(1),
+    exportOptions: { audioFormat: null, trim: { start: 2, end: null, mode: 'fast' } }
+  });
+  await until(() => updated.job(manualClip.jobId).status === 'completed');
+  const manualStart = native.filter(m => m.type === 'start_job').at(-1);
+  assert.equal(manualStart.subfolder, 'FreeVideoDownloader/Clips');
+  assert.equal(manualStart.filename, 'Class 1 [from 2s].mp4');
+  assert.deepEqual(manualStart.exportOptions, {
+    audioFormat: null,
+    trim: { start: 2, end: null, mode: 'fast' }
+  });
+});
+
+test('real FFmpeg pipeline: global skipIntro cuts to end in Videos/ and saves short video uncut with warning',
+  { timeout: 30000 }, async t => {
+  const { createCompanionSession, findBinary } = await import('../native-host/host.mjs');
+  const ffmpeg = findBinary('ffmpeg');
+  const probe = findBinary('ffprobe');
+  if (!ffmpeg || !probe) return t.skip('Requires local FFmpeg and FFprobe');
+  const fs = await import('node:fs/promises');
+  const path = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const run = promisify(execFile);
+  const dir = await fs.mkdtemp(path.join(tmpdir(), 'fvd-worker-skip-'));
+  const previous = process.env.FVD_DOWNLOADS_DIR;
+  process.env.FVD_DOWNLOADS_DIR = dir;
+  const sessions = [];
+  t.after(async () => {
+    await Promise.allSettled(sessions.map(s => s.cleanupAllJobs()));
+    if (previous === undefined) delete process.env.FVD_DOWNLOADS_DIR;
+    else process.env.FVD_DOWNLOADS_DIR = previous;
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+  });
+  const { send, job } = await fixture(t, { organizeBy: 'type', subfolder: 'AutoSkip', skipIntroSec: 1.5, skipIntroMode: 'precise', maxConcurrent: 1 });
+  const runtime = chrome.runtime;
+  const offscreen = event();
+  runtime.onMessage = offscreen;
+  await import('../offscreen/offscreen.js?native-skip-intro');
+  runtime.sendMessage = async m => m.type.startsWith('OFFSCREEN_')
+    ? new Promise(resolve => offscreen.fire(m, {}, resolve)) : send(m.type, m);
+  runtime.connectNative = () => {
+    const onMessage = event();
+    const session = createCompanionSession({ send: msg => queueMicrotask(() => onMessage.fire(msg)) });
+    sessions.push(session);
+    return {
+      onMessage, onDisconnect: event(), disconnect() {},
+      postMessage(msg) {
+        session.handleMessage(msg).catch(err => onMessage.fire({ type: 'error', error: err.message, ok: false }));
+      }
+    };
+  };
+  const file = path.join(dir, 'sample.mp4');
+  const opts = { windowsHide: true, timeout: 10000 };
+  await run(ffmpeg, ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=20',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100', '-t', '4', '-c:v', 'libx264', '-threads', '1',
+    '-g', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', file], opts);
+  const data = await fs.readFile(file);
+  globalThis.fetch = async () => new Response(data, { headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(data.length) } });
+
+  const trimmed = await send('START_DIRECT_DOWNLOAD', { ...video(1), filenameOverride: 'Lesson' });
+  await send('SAVE_SETTINGS', { settings: { skipIntroSec: 10 } });
+  const tooShort = await send('START_DIRECT_DOWNLOAD', { ...video(2), filenameOverride: 'Short' });
+
+  for (const [id, name, expected, warnPattern] of [
+    [trimmed.jobId, 'Videos/Lesson.mp4', 2.5, null],
+    [tooShort.jobId, 'Videos/Short.mp4', 4.0, /Skipped intro cut \(10s\) because video is only 4(\.\d)?s long; saved uncut\./]
+  ]) {
+    const deadline = Date.now() + 12000;
+    while (!['completed', 'error'].includes(job(id)?.status) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    assert.equal(job(id)?.status, 'completed', job(id)?.error || 'Export timed out');
+    const output = path.join(dir, 'AutoSkip', name);
+    assert.equal(path.resolve(job(id).outputPath), path.resolve(output));
+    const { stdout } = await run(probe, ['-v', 'error', '-of', 'json', '-show_format', output], opts);
+    const parsed = JSON.parse(stdout);
+    assert.ok(Math.abs(Number(parsed.format.duration) - expected) < 0.4, `Expected ~${expected}s, got ${parsed.format.duration}`);
+    if (warnPattern) assert.match(job(id).warning, warnPattern);
+  }
+});
+
+test('late-detected live HLS stream drops autoSkipIntro cleanly with warning; START_BATCH applies global skipIntro', async t => {
+  // 1. Live HLS manifest not flagged as isLive in tabMedia (companion offline -> must NOT fail on companion guard)
+  const liveHls = await fixture(t, { skipIntroSec: 15, skipIntroMode: 'fast' }, { tabMedia: { 3: [] } });
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url) === 'https://unit.test/live.m3u8') {
+      return new Response('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg0.ts\n');
+    }
+    return prevFetch(url);
+  };
+  const liveJob = await liveHls.send('START_HLS_DOWNLOAD', {
+    url: 'https://unit.test/live.m3u8',
+    title: 'Live Show'
+  });
+  await until(() => liveHls.sent.some(m => m.type === 'OFFSCREEN_DOWNLOAD_HLS' && m.jobId === liveJob.jobId));
+  const hlsMsg = liveHls.sent.find(m => m.type === 'OFFSCREEN_DOWNLOAD_HLS' && m.jobId === liveJob.jobId);
+  assert.equal(hlsMsg.exportOptions, undefined);
+  assert.equal(liveHls.job(liveJob.jobId).request.exportOptions, null);
+  assert.match(liveHls.job(liveJob.jobId).warning, /Skip intro is not applied to live streams\./);
+
+  // 2. Manual trim on a late-detected live HLS stream still throws
+  chrome.runtime.connectNative = () => {
+    const onMessage = event();
+    return {
+      onMessage, onDisconnect: event(), disconnect() {},
+      postMessage(msg) {
+        if (msg.type === 'ping') {
+          queueMicrotask(() => onMessage.fire({
+            ok: true, type: 'pong', supportsMkv: true, supportsSubtitles: true,
+            supportsAudioExport: true, supportsTrim: true, supportsOpenEndTrim: true
+          }));
+        }
+      }
+    };
+  };
+  await new Promise(resolve => setTimeout(resolve, 1600)); // bypass 1500ms disconnected cache
+  const manualLive = await liveHls.send('START_HLS_DOWNLOAD', {
+    url: 'https://unit.test/live.m3u8',
+    title: 'Live Clip',
+    exportOptions: { audioFormat: null, trim: { start: 2, end: 8, mode: 'fast' } }
+  });
+  await until(() => liveHls.job(manualLive.jobId).status === 'error');
+  assert.equal(liveHls.job(manualLive.jobId).error, 'Choose an on-demand video for trimming.');
+
+  // 3. START_BATCH injects autoSkipIntro for eligible items and preserves it on queued jobs
+  const batchItems = [
+    { ...video(1), kind: 'direct', pageUrl: 'https://school.test/a', duration: 90 },
+    { ...video(2), kind: 'direct', pageUrl: 'https://school.test/b', duration: 5 }
+  ];
+  const batchEnv = await fixture(
+    t,
+    { maxConcurrent: 1, skipIntroSec: 12, skipIntroMode: 'precise', skipIntroDomains: ['school.test'], organizeBy: 'type' },
+    { tabMedia: { 3: batchItems } }
+  );
+  const res = await batchEnv.send('START_BATCH', { items: [video(1), video(2)] });
+  assert.equal(res.ok, true);
+  assert.equal(res.count, 2);
+  const allJobs = Object.values(batchEnv.session.data.downloadJobs);
+  const job1 = allJobs.find(j => j.request.url === video(1).url);
+  const job2 = allJobs.find(j => j.request.url === video(2).url);
+  assert.deepEqual(job1.request.exportOptions, {
+    audioFormat: null,
+    trim: { start: 12, end: null, mode: 'precise', autoSkipIntro: true }
+  });
+  assert.equal(job1.filename, 'FreeVideoDownloader/Videos/Class 1.mp4');
+  assert.equal(job2.request.exportOptions, null);
+  assert.match(job2.request.initialWarning, /Skipped intro cut \(12s\) because video is only 5s long; saved uncut\./);
 });

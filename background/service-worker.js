@@ -1,6 +1,6 @@
 import { initDevReloader, setDevReloadEnabled } from './dev-reloader.js';
 import { parseMpd } from './dash-utils.js';
-import { defaults as DEFAULT_SETTINGS, normalizeSettings, planTracks, readSettings } from './download-policy.js';
+import { defaults as DEFAULT_SETTINGS, normalizeSettings, planTracks, readSettings, shouldApplySkipIntro } from './download-policy.js';
 import { browserState, claimJobs, patchJob, publicJob, settled } from './queue.js';
 import { loadSubtitle } from './subtitles.js';
 import { makeOutputName, validateExport } from './organize.js';
@@ -803,9 +803,26 @@ async function ensureOffscreenDocument() {
   await creatingOffscreen;
 }
 
+function mergeJobWarnings(existing, incoming = []) {
+  const base = String(existing || '').trim();
+  const parts = base ? [base] : [];
+  for (const raw of incoming) {
+    const text = String(raw || '').trim();
+    if (!text) continue;
+    if (parts.some(p => p === text || p.includes(text))) continue;
+    parts.push(text);
+  }
+  return parts.join(' ');
+}
+
 async function updateDownloadJob(jobId, patch) {
   const job = await editJobs(jobs => {
-    const next = patchJob(jobs, jobId, patch);
+    let resolved = patch;
+    if (patch && Array.isArray(patch.appendWarnings)) {
+      const { appendWarnings, ...rest } = patch;
+      resolved = { ...rest, warning: mergeJobWarnings(jobs[jobId]?.warning, appendWarnings) };
+    }
+    const next = patchJob(jobs, jobId, resolved);
     if (next) Object.assign(next, measure(next));
     return next;
   });
@@ -871,6 +888,7 @@ async function checkCompanionStatus(forceRefresh = false) {
             supportsSubtitles: msg.supportsSubtitles === true,
             supportsAudioExport: msg.supportsAudioExport === true,
             supportsTrim: msg.supportsTrim === true,
+            supportsOpenEndTrim: msg.supportsOpenEndTrim === true,
             version: msg.version || '',
             ffmpegPath: msg.ffmpegPath || '',
             ffprobePath: msg.ffprobePath || '',
@@ -1038,6 +1056,7 @@ async function startCompanionJob({
         progress: 100,
         note: [exportOptions?.audioFormat ? exportOptions.audioFormat.toUpperCase() + ' (FFmpeg)' :
           outputFormat === 'mkv' ? 'MKV (FFmpeg)' : 'Faststart MP4 (FFmpeg)', ...result.warnings].join(' · '),
+        appendWarnings: result.warnings,
         error: null
       }).catch(() => {});
       cleanupJobDnrRule(jobId).catch(() => {});
@@ -1701,17 +1720,36 @@ async function enqueue(message) {
       const key = source?.dedupeKey || item.url;
       if (batch && seen.has(key)) continue;
       seen.add(key);
-      const exportOptions = validateExport(item.exportOptions);
+      let exportOptions = validateExport(item.exportOptions);
       if (kind === 'mse' && exportOptions) throw new Error('Choose a file or playlist to export.');
       if (source?.isLive && exportOptions?.trim) throw new Error('Choose an on-demand video for trimming.');
       if (kind === 'mse' && pending.filter(j => !['paused','interrupted'].includes(j.status)).length >= options.maxConcurrent) {
         throw new Error('Buffered video cannot wait in the queue. Try again when a slot is free.');
       }
       const prefs = item.audioLanguage == null ? options : normalizeSettings({...options,audioLanguage:item.audioLanguage});
+      const site = safeHostFromUrl(source?.pageUrl || source?.referrer || source?.referer || source?.url);
+      let initialWarning = '';
+      if (!exportOptions?.trim && item.skipIntroOverride !== 'off' &&
+          shouldApplySkipIntro(prefs, site || safeHostFromUrl(item.url))) {
+        const sourceDuration = Number(source?.duration);
+        if (source?.isLive) {
+          initialWarning = 'Skip intro is not applied to live streams.';
+        } else if (kind === 'mse') {
+          initialWarning = 'Skip intro is not supported for MSE streams; saved uncut.';
+        } else if (Number.isFinite(sourceDuration) && sourceDuration > 0 && sourceDuration <= prefs.skipIntroSec) {
+          initialWarning = `Skipped intro cut (${prefs.skipIntroSec}s) because video is only ${Math.round(sourceDuration * 10) / 10}s long; saved uncut.`;
+        } else {
+          exportOptions = {
+            audioFormat: exportOptions?.audioFormat || null,
+            trim: { start: prefs.skipIntroSec, end: null, mode: prefs.skipIntroMode, autoSkipIntro: true }
+          };
+        }
+      }
       const request = { ...item, tabId, requestedAt:now, exportOptions, sourceHeight:source?.height,
-        site:safeHostFromUrl(source?.pageUrl || source?.referrer || source?.referer || source?.url),
+        site,
         url:kind === 'mse' ? source?.url || '' : item.url,
-        subtitleTracks:kind === 'direct' ? source?.subtitleTracks || [] : [] };
+        subtitleTracks:kind === 'direct' ? source?.subtitleTracks || [] : [],
+        ...(initialWarning ? { initialWarning } : {}) };
       const entry = {id:kind + '_' + crypto.randomUUID(), kind, request, options:prefs,
         filename:outputPathFor(request,prefs), queuedAt:now, status:'queued', progress:0};
       if (history && kind !== 'mse') {
@@ -1749,6 +1787,7 @@ async function launchJob(job) {
     return;
   }
   if (kind === 'mse') {
+    if (request.initialWarning) await updateDownloadJob(jobId, { warning: request.initialWarning });
     const result = await startMseDownload({ ...request, jobId, settings:options, displayFilename:job.filename });
     if (!result.ok) throw new Error(result.error);
     return;
@@ -1756,20 +1795,43 @@ async function launchJob(job) {
   const parsed = kind === 'hls' ? await inspectHlsVariants(request.url, request.tabId, true)
     : kind === 'dash' ? await inspectDashVariants(request.url, request.tabId)
     : { subtitleTracks: request.subtitleTracks };
-  const {exportOptions} = request;
+  let exportOptions = request.exportOptions;
+  let droppedAutoSkipForLive = false;
+  if (exportOptions?.trim?.autoSkipIntro && parsed.isLive) {
+    droppedAutoSkipForLive = true;
+    exportOptions = exportOptions.audioFormat ? { audioFormat: exportOptions.audioFormat, trim: null } : null;
+    request.exportOptions = exportOptions;
+  }
   const plan = planTracks(kind, parsed, exportOptions ? {...request,subtitleMode:'off'} : request, options);
+  if (droppedAutoSkipForLive) plan.warnings.push('Skip intro is not applied to live streams.');
+  if (request.initialWarning) plan.warnings.push(request.initialWarning);
   const companion = kind === 'direct' && !exportOptions ? null : await checkCompanionStatus();
   if (exportOptions?.audioFormat && !companion?.supportsAudioExport) {
     throw new Error('Audio extraction needs the updated FFmpeg Companion.');
   }
-  if (exportOptions?.trim && !companion?.supportsTrim) throw new Error('Trimming needs the updated FFmpeg Companion.');
+  if (exportOptions?.trim && exportOptions.trim.end === null) {
+    if (!companion?.connected) {
+      throw new Error(exportOptions.trim.autoSkipIntro
+        ? 'Skip intro requires the FFmpeg Companion. Start or install the Companion, or set Skip intro to 0s.'
+        : 'Open-ended trimming requires the FFmpeg Companion.');
+    }
+    if (!companion?.supportsOpenEndTrim) {
+      throw new Error(exportOptions.trim.autoSkipIntro
+        ? 'Skip intro needs the updated FFmpeg Companion. Re-run install-companion.bat or set Skip intro to 0s.'
+        : 'Open-ended trimming needs the updated FFmpeg Companion.');
+    }
+  } else if (exportOptions?.trim && !companion?.supportsTrim) {
+    throw new Error('Trimming needs the updated FFmpeg Companion.');
+  }
   if (exportOptions?.trim && parsed.isLive) throw new Error('Choose an on-demand video for trimming.');
   if (!exportOptions?.audioFormat && (kind !== 'direct' || exportOptions) && options.outputFormat === 'mkv' && !companion?.supportsMkv) {
     throw new Error('MKV needs the updated FFmpeg Companion. Choose MP4 or update the companion.');
   }
   const baseFilename = outputPathFor(request,options,plan);
   const settings = {...options, subfolder:baseFilename.split('/').slice(0,-1).join('/')};
-  if (exportOptions?.trim && options.subtitleMode !== 'off') plan.warnings.push('Clips do not include subtitles.');
+  if (exportOptions?.trim && options.subtitleMode !== 'off') {
+    plan.warnings.push(exportOptions.trim.autoSkipIntro ? 'Intro skip does not include subtitles.' : 'Clips do not include subtitles.');
+  }
   let subtitle = null;
   let sidecar = plan.subtitle;
   if (plan.subtitle && plan.mode === 'embed') {
@@ -1788,7 +1850,8 @@ async function launchJob(job) {
   }
   await updateDownloadJob(jobId, {
     filename:baseFilename, warning:plan.warnings.join(' '), sidecar:sidecar || null,
-    saveAs:options.saveAs && !companion?.connected, subfolder:settings.subfolder
+    saveAs:options.saveAs && !companion?.connected, subfolder:settings.subfolder,
+    ...(droppedAutoSkipForLive ? { request: { ...job.request, exportOptions } } : {})
   });
   const args = { ...request, ...plan, jobId, settings, baseFilename, companion, subtitle };
   if (kind === 'direct' && exportOptions) {

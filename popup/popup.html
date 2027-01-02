@@ -136,6 +136,25 @@
           <label class="field-label" for="opt-subfolder">Subfolder under <code>Downloads</code></label>
           <input type="text" id="opt-subfolder" class="field-control" value="FreeVideoDownloader" placeholder="Blank for Downloads root" spellcheck="false" autocomplete="off">
         </div>
+        <div class="settings-group">
+          <div class="settings-grid">
+            <div class="field-group">
+              <label class="field-label" for="opt-skip-intro-sec">Skip intro (sec)</label>
+              <input id="opt-skip-intro-sec" type="number" min="0" max="3600" step="1" value="0" class="field-control">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="opt-skip-intro-mode">Intro cut mode</label>
+              <select id="opt-skip-intro-mode" class="field-control">
+                <option value="fast" selected>Fast (keyframe)</option>
+                <option value="precise">Precise (re-encode)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="opt-skip-intro-domains">Skip intro sites (optional)</label>
+            <input id="opt-skip-intro-domains" type="text" class="field-control" placeholder="All sites if blank (e.g. example.com)" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
         <p id="settings-hint" class="settings-hint" aria-live="polite" hidden></p>
         <label class="checkbox-row" for="opt-save-as">
           <input type="checkbox" id="opt-save-as">

@@ -65,6 +65,9 @@ const elements = {
   optSubtitleMode: document.getElementById('opt-subtitle-mode'),
   optSubtitleLang: document.getElementById('opt-subtitle-lang'),
   optSubfolder: document.getElementById('opt-subfolder'),
+  optSkipIntroSec: document.getElementById('opt-skip-intro-sec'),
+  optSkipIntroMode: document.getElementById('opt-skip-intro-mode'),
+  optSkipIntroDomains: document.getElementById('opt-skip-intro-domains'),
   optSaveAs: document.getElementById('opt-save-as'),
   optAutoReload: document.getElementById('opt-auto-reload'),
   optFilenameTemplate: document.getElementById('opt-filename-template'),
@@ -94,12 +97,18 @@ const DEFAULT_SETTINGS = {
   saveAs: false,
   subfolder: 'FreeVideoDownloader',
   autoReload: true,
+  skipIntroSec: 0,
+  skipIntroMode: 'fast',
+  skipIntroDomains: [],
   ...DEFAULT_LIBRARY_SETTINGS
 };
 
 const VALID_MAX_HEIGHTS = new Set([0, 720, 1080, 2160]);
 const VALID_OUTPUT_FORMATS = new Set(['mp4', 'mkv']);
 const VALID_SUBTITLE_MODES = new Set(['off', 'sidecar', 'embed']);
+const VALID_SKIP_INTRO_MODES = new Set(['fast', 'precise']);
+const MAX_SKIP_INTRO_SEC = 3600;
+const MAX_SKIP_INTRO_DOMAINS = 100;
 const BCP47_REGEX = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
 const INVALID_SUBFOLDER_CHARS_REGEX = /[<>:"|?*\x00-\x1f]/;
 
@@ -107,7 +116,7 @@ const DIRECT_POLL_INTERVAL_MS = 1000;
 
 let currentTab = null;
 let latestCompanion = { connected: false };
-let latestSettings = { ...DEFAULT_SETTINGS, hiddenDomains: [] };
+let latestSettings = { ...DEFAULT_SETTINGS, hiddenDomains: [], skipIntroDomains: [] };
 let latestJobs = [];
 let latestHistory = [];
 let latestTabState = null;
@@ -238,6 +247,26 @@ function normalizeSubtitleMode(value) {
   return VALID_SUBTITLE_MODES.has(str) ? str : DEFAULT_SETTINGS.subtitleMode;
 }
 
+function normalizeSkipIntroSec(value) {
+  if (value === '' || value === null || value === undefined) return DEFAULT_SETTINGS.skipIntroSec;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0 || num > MAX_SKIP_INTRO_SEC) {
+    return DEFAULT_SETTINGS.skipIntroSec;
+  }
+  return num;
+}
+
+function normalizeSkipIntroMode(value) {
+  const str = String(value || '').toLowerCase();
+  return VALID_SKIP_INTRO_MODES.has(str) ? str : DEFAULT_SETTINGS.skipIntroMode;
+}
+
+function normalizeSkipIntroDomains(raw) {
+  const check = validateHiddenDomains(raw);
+  if (!check.ok || check.value.length > MAX_SKIP_INTRO_DOMAINS) return [];
+  return check.value;
+}
+
 function normalizeSettings(raw = {}) {
   return {
     maxConcurrent: normalizeMaxConcurrent(raw.maxConcurrent),
@@ -249,8 +278,43 @@ function normalizeSettings(raw = {}) {
     saveAs: Boolean(raw.saveAs),
     subfolder: typeof raw.subfolder === 'string' ? raw.subfolder.trim() : DEFAULT_SETTINGS.subfolder,
     autoReload: raw.autoReload !== false,
+    skipIntroSec: normalizeSkipIntroSec(raw.skipIntroSec),
+    skipIntroMode: normalizeSkipIntroMode(raw.skipIntroMode),
+    skipIntroDomains: normalizeSkipIntroDomains(raw.skipIntroDomains),
     ...normalizeLibrarySettings(raw)
   };
+}
+
+function validateSkipIntroSec(raw) {
+  if (raw === '' || raw === null || raw === undefined) {
+    return { ok: true, value: 0 };
+  }
+  const str = String(raw).trim();
+  if (!str) {
+    return { ok: true, value: 0 };
+  }
+  const num = Number(str);
+  if (!Number.isFinite(num) || num < 0 || num > MAX_SKIP_INTRO_SEC) {
+    return { ok: false, error: 'Skip intro seconds must be between 0 and 3600.' };
+  }
+  return { ok: true, value: num };
+}
+
+function validateSkipIntroDomains(raw) {
+  const check = validateHiddenDomains(raw);
+  if (!check.ok) {
+    return {
+      ok: false,
+      error: check.error.replace(/^Invalid domain/, 'Invalid skip intro site')
+    };
+  }
+  if (check.value.length > MAX_SKIP_INTRO_DOMAINS) {
+    return {
+      ok: false,
+      error: `Enter up to ${MAX_SKIP_INTRO_DOMAINS} skip intro sites.`
+    };
+  }
+  return check;
 }
 
 function validateSubfolder(raw) {
@@ -1685,9 +1749,13 @@ function getExportSnapshotSig(settings = latestSettings, companion = latestCompa
     subfolder: settings?.subfolder || '',
     filenameTemplate: settings?.filenameTemplate || '',
     organizeBy: settings?.organizeBy || 'none',
+    skipIntroSec: normalizeSkipIntroSec(settings?.skipIntroSec),
+    skipIntroMode: normalizeSkipIntroMode(settings?.skipIntroMode),
+    skipIntroDomains: Array.isArray(settings?.skipIntroDomains) ? settings.skipIntroDomains : [],
     connected: Boolean(companion?.connected),
     supportsAudioExport: Boolean(companion?.supportsAudioExport),
-    supportsTrim: Boolean(companion?.supportsTrim)
+    supportsTrim: Boolean(companion?.supportsTrim),
+    supportsOpenEndTrim: Boolean(companion?.supportsOpenEndTrim)
   });
 }
 
@@ -2583,7 +2651,12 @@ function updateSettingsHint(errorText = '') {
   }
   const format = normalizeOutputFormat(elements.optOutputFormat?.value ?? latestSettings.outputFormat);
   const subMode = normalizeSubtitleMode(elements.optSubtitleMode?.value ?? latestSettings.subtitleMode);
-  if (format === 'mkv' && !latestCompanion.connected) {
+  const skipIntroSec = normalizeSkipIntroSec(elements.optSkipIntroSec?.value ?? latestSettings.skipIntroSec);
+  if (skipIntroSec > 0 && !latestCompanion.connected) {
+    elements.settingsHint.className = 'settings-hint is-warn';
+    elements.settingsHint.textContent = 'Skip intro requires the FFmpeg Companion. Matching downloads will stop until it is connected.';
+    elements.settingsHint.hidden = false;
+  } else if (format === 'mkv' && !latestCompanion.connected) {
     elements.settingsHint.className = 'settings-hint is-warn';
     elements.settingsHint.textContent = 'MKV applies to streams only and requires FFmpeg Companion.';
     elements.settingsHint.hidden = false;
@@ -2633,6 +2706,15 @@ function renderSettings(settings = {}, { preserveFocused = false } = {}) {
   setIfUnfocused(elements.optSubfolder, (el) => {
     el.value = normalized.subfolder;
   });
+  setIfUnfocused(elements.optSkipIntroSec, (el) => {
+    el.value = String(normalized.skipIntroSec);
+  });
+  setIfUnfocused(elements.optSkipIntroMode, (el) => {
+    el.value = normalized.skipIntroMode;
+  });
+  setIfUnfocused(elements.optSkipIntroDomains, (el) => {
+    el.value = formatHiddenDomains(normalized.skipIntroDomains);
+  });
   setIfUnfocused(elements.optSaveAs, (el) => {
     el.checked = normalized.saveAs;
   });
@@ -2663,6 +2745,9 @@ function renderSettings(settings = {}, { preserveFocused = false } = {}) {
 
   if (elements.optSubtitleLang) {
     elements.optSubtitleLang.disabled = normalized.subtitleMode === 'off';
+  }
+  if (elements.optSkipIntroMode) {
+    elements.optSkipIntroMode.disabled = normalized.skipIntroSec <= 0;
   }
 
   if (elements.historyNote) {
@@ -2697,6 +2782,39 @@ async function settingsChanged(statusText = 'Settings saved.') {
     settingsErrorMessage = subfolderCheck.error;
     updateSettingsHint(subfolderCheck.error);
     setStatus(subfolderCheck.error);
+    return;
+  }
+
+  const skipIntroSecCheck = validateSkipIntroSec(
+    elements.optSkipIntroSec ? elements.optSkipIntroSec.value : latestSettings.skipIntroSec
+  );
+  if (!skipIntroSecCheck.ok) {
+    settingsErrorMessage = skipIntroSecCheck.error;
+    updateSettingsHint(skipIntroSecCheck.error);
+    setStatus(skipIntroSecCheck.error);
+    return;
+  }
+
+  const rawSkipIntroMode = String(
+    elements.optSkipIntroMode ? elements.optSkipIntroMode.value : latestSettings.skipIntroMode
+  ).toLowerCase();
+  if (!VALID_SKIP_INTRO_MODES.has(rawSkipIntroMode)) {
+    const errMsg = 'Intro cut mode must be fast or precise.';
+    settingsErrorMessage = errMsg;
+    updateSettingsHint(errMsg);
+    setStatus(errMsg);
+    return;
+  }
+
+  const skipIntroDomainsCheck = validateSkipIntroDomains(
+    elements.optSkipIntroDomains
+      ? elements.optSkipIntroDomains.value
+      : formatHiddenDomains(latestSettings.skipIntroDomains)
+  );
+  if (!skipIntroDomainsCheck.ok) {
+    settingsErrorMessage = skipIntroDomainsCheck.error;
+    updateSettingsHint(skipIntroDomainsCheck.error);
+    setStatus(skipIntroDomainsCheck.error);
     return;
   }
 
@@ -2762,6 +2880,9 @@ async function settingsChanged(statusText = 'Settings saved.') {
     saveAs: Boolean(elements.optSaveAs?.checked),
     subfolder: subfolderCheck.value,
     autoReload: Boolean(elements.optAutoReload?.checked),
+    skipIntroSec: skipIntroSecCheck.value,
+    skipIntroMode: rawSkipIntroMode,
+    skipIntroDomains: skipIntroDomainsCheck.value,
     historyEnabled: nextHistoryEnabled,
     filenameTemplate: templateCheck.value,
     organizeBy: normalizeOrganizeBy(elements.optOrganizeBy?.value ?? latestSettings.organizeBy),
@@ -2773,6 +2894,9 @@ async function settingsChanged(statusText = 'Settings saved.') {
 
   if (elements.optSubtitleLang) {
     elements.optSubtitleLang.disabled = nextSettings.subtitleMode === 'off';
+  }
+  if (elements.optSkipIntroMode) {
+    elements.optSkipIntroMode.disabled = nextSettings.skipIntroSec <= 0;
   }
   updateSettingsHint('');
 
@@ -2798,7 +2922,9 @@ async function settingsChanged(statusText = 'Settings saved.') {
       renderHistory([]);
     }
 
-    if (latestSettings.outputFormat === 'mkv' && !latestCompanion.connected) {
+    if (latestSettings.skipIntroSec > 0 && !latestCompanion.connected) {
+      setStatus('Skip intro requires the FFmpeg Companion. Matching downloads will stop until it is connected.');
+    } else if (latestSettings.outputFormat === 'mkv' && !latestCompanion.connected) {
       setStatus('MKV saved for streams (connect FFmpeg Companion to use).');
     } else if (latestSettings.subtitleMode === 'embed' && !latestCompanion.connected) {
       setStatus('Embed saved (connect FFmpeg Companion to use).');
@@ -2979,6 +3105,15 @@ elements.optAudioLang.addEventListener('change', () => settingsChanged('Audio la
 elements.optSubtitleMode.addEventListener('change', () => settingsChanged('Subtitle mode saved.'));
 elements.optSubtitleLang.addEventListener('change', () => settingsChanged('Subtitle language saved.'));
 elements.optSubfolder.addEventListener('change', () => settingsChanged('Download folder setting saved.'));
+if (elements.optSkipIntroSec) {
+  elements.optSkipIntroSec.addEventListener('change', () => settingsChanged('Skip intro setting saved.'));
+}
+if (elements.optSkipIntroMode) {
+  elements.optSkipIntroMode.addEventListener('change', () => settingsChanged('Intro cut mode saved.'));
+}
+if (elements.optSkipIntroDomains) {
+  elements.optSkipIntroDomains.addEventListener('change', () => settingsChanged('Skip intro sites saved.'));
+}
 elements.optSaveAs.addEventListener('change', () => settingsChanged('Save prompt setting saved.'));
 elements.optAutoReload.addEventListener('change', () =>
   settingsChanged(elements.optAutoReload.checked ? 'Auto-reload enabled.' : 'Auto-reload disabled.')

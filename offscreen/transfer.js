@@ -716,7 +716,7 @@ const MANIFEST_MIME_TYPES = new Set([
 /**
  * Validate optional export processing options without mutating the caller's object.
  * @param {unknown} exportOptions
- * @returns {{ audioFormat: 'mp3' | 'm4a' | null, trim: { start: number, end: number, mode: 'fast' | 'precise' } | null, hasProcessing: boolean }}
+ * @returns {{ audioFormat: 'mp3' | 'm4a' | null, trim: { start: number, end: number | null, mode: 'fast' | 'precise', autoSkipIntro?: true } | null, hasProcessing: boolean }}
  */
 export function validateExportOptions(exportOptions) {
   if (exportOptions === undefined || exportOptions === null) {
@@ -739,17 +739,25 @@ export function validateExportOptions(exportOptions) {
     if (typeof exportOptions.trim !== 'object' || Array.isArray(exportOptions.trim)) {
       throw new Error('Invalid trim options: expected an object or null.');
     }
-    const { start, end, mode } = exportOptions.trim;
-    if (typeof start !== 'number' || !Number.isFinite(start) || start < 0) {
-      throw new Error('Invalid trim range: start time must be a non-negative number.');
-    }
-    if (typeof end !== 'number' || !Number.isFinite(end) || end <= start) {
-      throw new Error('Invalid trim range: end time must be greater than start time.');
-    }
+    const { start, end: rawEnd, mode, autoSkipIntro } = exportOptions.trim;
+    const end = rawEnd == null ? null : rawEnd;
     if (mode !== undefined && mode !== null && mode !== 'fast' && mode !== 'precise') {
       throw new Error(`Unsupported trim mode: ${String(mode)}`);
     }
+    if (end === null) {
+      if (typeof start !== 'number' || !Number.isFinite(start) || start <= 0 || start > 604800) {
+        throw new Error('Invalid trim range: start time must be greater than 0 for open-ended trim.');
+      }
+    } else {
+      if (typeof start !== 'number' || !Number.isFinite(start) || start < 0) {
+        throw new Error('Invalid trim range: start time must be a non-negative number.');
+      }
+      if (typeof end !== 'number' || !Number.isFinite(end) || end <= start || end > 604800) {
+        throw new Error('Invalid trim range: end time must be greater than start time.');
+      }
+    }
     trim = { start, end, mode: mode || 'fast' };
+    if (autoSkipIntro) trim.autoSkipIntro = true;
   }
 
   return {

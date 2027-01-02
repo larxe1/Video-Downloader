@@ -905,6 +905,14 @@ progress {
   border-block-start: 1px solid var(--border);
 }
 
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--border);
+}
+
 .settings-subdisclosure summary {
   cursor: pointer;
   font-size: 11.5px;

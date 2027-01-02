@@ -38,3 +38,45 @@ test('invalid templates, filter rules and exports are rejected; malformed stored
   const options = {audioFormat:'m4a',trim:{start:0.25,end:6,mode:'precise'}};
   assert.deepEqual(validateExport(options),options);
 });
+
+test('open-ended trim and autoSkipIntro validation and output naming', () => {
+  assert.deepEqual(
+    validateExport({ audioFormat: null, trim: { start: 15, end: null, mode: 'fast' } }),
+    { audioFormat: null, trim: { start: 15, end: null, mode: 'fast' } }
+  );
+  assert.deepEqual(
+    validateExport({ audioFormat: null, trim: { start: 15, mode: 'precise', autoSkipIntro: false } }),
+    { audioFormat: null, trim: { start: 15, end: null, mode: 'precise' } }
+  );
+  assert.equal(
+    'autoSkipIntro' in validateExport({ audioFormat: null, trim: { start: 1, end: 5, mode: 'fast' } }).trim,
+    false
+  );
+  assert.deepEqual(
+    validateExport({ audioFormat: 'm4a', trim: { start: 20, end: null, mode: 'fast', autoSkipIntro: true } }),
+    { audioFormat: 'm4a', trim: { start: 20, end: null, mode: 'fast', autoSkipIntro: true } }
+  );
+  for (const trim of [
+    { start: 0, end: null, mode: 'fast' },
+    { start: -2, end: null, mode: 'fast' },
+    { start: 604801, end: null, mode: 'fast' },
+    { start: Number.NaN, end: null, mode: 'fast' },
+    'invalid'
+  ]) {
+    assert.throws(() => validateExport({ trim }));
+  }
+
+  assert.equal(
+    makeOutputName({ ...base, settings: { organizeBy: 'type' }, exportOptions: { trim: { start: 15, end: null, mode: 'fast' } } }),
+    'Clips/Procedural Law (1080p) [from 15s].mp4'
+  );
+  assert.equal(
+    makeOutputName({ ...base, settings: { organizeBy: 'type' }, exportOptions: { trim: { start: 15, end: null, mode: 'fast', autoSkipIntro: true } } }),
+    'Videos/Procedural Law (1080p).mp4'
+  );
+  assert.equal(
+    makeOutputName({ ...base, settings: { organizeBy: 'type' }, ext: 'mp3',
+      exportOptions: { audioFormat: 'mp3', trim: { start: 15, end: null, mode: 'precise', autoSkipIntro: true } } }),
+    'Audio/Procedural Law.mp3'
+  );
+});

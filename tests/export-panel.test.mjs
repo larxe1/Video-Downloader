@@ -143,7 +143,8 @@ function setupPanel(overrides = {}) {
     companion: overrides.companion ?? {
       connected: true,
       supportsAudioExport: true,
-      supportsTrim: true
+      supportsTrim: true,
+      supportsOpenEndTrim: true
     },
     startDownload,
     setStatus: (msg) => statuses.push(msg)
@@ -155,6 +156,7 @@ function setupPanel(overrides = {}) {
   const startInput = findByAriaLabel(panel, 'clip start time');
   const endInput = findByAriaLabel(panel, 'clip end time');
   const modeSelect = findByAriaLabel(panel, 'clip cut mode');
+  const introSkipSelect = findAll(panel, (el) => el.dataset.field === 'intro-skip')[0] || null;
   const submitBtn = findAll(panel, (el) => el.tagName === 'BUTTON')[0];
   const notes = findAll(panel, (el) => el.classList.contains('variant-note'));
   const previewNote = notes[0];
@@ -167,6 +169,7 @@ function setupPanel(overrides = {}) {
     startInput,
     endInput,
     modeSelect,
+    introSkipSelect,
     submitBtn,
     notes,
     previewNote,
@@ -323,9 +326,22 @@ test('clip trim supports seconds, MM:SS, HH:MM:SS, fast/precise, and audio+trim 
 test('invalid clip ranges disable submit with clear messages', () => {
   const ctx = setupPanel();
 
-  ctx.startInput.setValue('10');
+  assert.equal(ctx.endInput.placeholder, 'optional (to end)');
+
+  // End-only clip rejected
+  ctx.endInput.setValue('10');
   assert.equal(ctx.submitBtn.disabled, true);
-  assert.match(ctx.previewNote.textContent, /both clip start and end/i);
+  assert.equal(ctx.previewNote.textContent, 'Enter a clip start time, or leave both blank.');
+
+  // Start of 0 with blank end rejected
+  ctx.startInput.setValue('0');
+  ctx.endInput.setValue('');
+  assert.equal(ctx.submitBtn.disabled, true);
+  assert.equal(ctx.previewNote.textContent, 'Clip start must be greater than 0 when clip end is blank.');
+
+  // Start-only > 0 is valid open-ended trim
+  ctx.startInput.setValue('10');
+  assert.equal(ctx.submitBtn.disabled, false);
 
   ctx.endInput.setValue('10');
   assert.equal(ctx.submitBtn.disabled, true);
@@ -351,6 +367,202 @@ test('invalid clip ranges disable submit with clear messages', () => {
 
   ctx.endInput.setValue('604800');
   assert.equal(ctx.submitBtn.disabled, false);
+});
+
+test('open-ended start-only trim emits end: null and gates on supportsOpenEndTrim', async () => {
+  const ctx = setupPanel({
+    settings: {
+      filenameTemplate: '',
+      organizeBy: 'type',
+      maxHeight: 1080,
+      audioLanguage: '',
+      outputFormat: 'mp4',
+      subfolder: ''
+    }
+  });
+
+  ctx.startInput.setValue('15');
+  assert.equal(ctx.endInput.value, '');
+  assert.equal(ctx.modeSelect.disabled, false);
+  assert.equal(ctx.submitBtn.disabled, false);
+  assert.equal(ctx.submitBtn.textContent, 'Export Clip');
+  assert.equal(ctx.previewNote.textContent, 'Save as: Clips/Sample Video [from 15s].mp4');
+
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+  assert.deepEqual(ctx.calls[0].exportOptions, {
+    audioFormat: null,
+    trim: { start: 15, end: null, mode: 'fast' }
+  });
+
+  ctx.startInput.setValue('1:05');
+  ctx.modeSelect.setValue('precise', 'change');
+  assert.equal(ctx.previewNote.textContent, 'Save as: Clips/Sample Video [from 65s].mp4');
+
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+  assert.deepEqual(ctx.calls[1].exportOptions, {
+    audioFormat: null,
+    trim: { start: 65, end: null, mode: 'precise' }
+  });
+
+  // Companion lacking supportsOpenEndTrim blocks open-ended trim submit, keeps bounded trim working
+  const noOpenEnd = setupPanel({
+    companion: {
+      connected: true,
+      supportsAudioExport: true,
+      supportsTrim: true,
+      supportsOpenEndTrim: false
+    }
+  });
+  noOpenEnd.startInput.setValue('10');
+  assert.equal(noOpenEnd.submitBtn.disabled, true);
+  assert.match(noOpenEnd.previewNote.textContent, /Update FFmpeg Companion.*open-ended/i);
+
+  noOpenEnd.endInput.setValue('20');
+  assert.equal(noOpenEnd.submitBtn.disabled, false);
+  assert.match(noOpenEnd.previewNote.textContent, /^Save as:/);
+});
+
+test('global skip intro renders Intro skip override, previews effective output, and gates offline/outdated Companion', async () => {
+  const ctx = setupPanel({
+    item: {
+      kind: 'direct',
+      url: 'https://cdn.example.com/media/clip.webm',
+      pageUrl: 'https://www.example.com/watch?v=1',
+      ext: 'webm',
+      qualityLabel: '720p'
+    },
+    settings: {
+      filenameTemplate: '',
+      organizeBy: 'type',
+      maxHeight: 1080,
+      audioLanguage: '',
+      outputFormat: 'mkv',
+      subfolder: '',
+      skipIntroSec: 30,
+      skipIntroMode: 'precise',
+      skipIntroDomains: ['example.com']
+    }
+  });
+
+  assert.ok(ctx.introSkipSelect);
+  assert.equal(ctx.introSkipSelect.getAttribute('data-field'), 'intro-skip');
+  assert.deepEqual(
+    ctx.introSkipSelect.children.map((o) => o.value),
+    ['global', 'off']
+  );
+  assert.match(ctx.introSkipSelect.children[0].textContent, /Global default \(skip 30s, precise\)/);
+
+  // Effective preview keeps Videos folder, omits [from 30s] suffix, and uses mkv because intro cut runs
+  assert.equal(ctx.previewNote.textContent, 'Save as: Videos/Sample Video.mkv');
+  assert.equal(ctx.submitBtn.disabled, false);
+
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+  assert.equal('skipIntroOverride' in ctx.calls[0], false);
+  assert.equal('exportOptions' in ctx.calls[0], false);
+
+  // Switching to Off restores original webm preview and sends skipIntroOverride: 'off'
+  ctx.introSkipSelect.setValue('off', 'change');
+  assert.equal(ctx.previewNote.textContent, 'Save as: Videos/Sample Video.webm');
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+  assert.equal(ctx.calls[1].skipIntroOverride, 'off');
+  assert.equal('exportOptions' in ctx.calls[1], false);
+
+  // Typing a manual clip disables intro skip selector and overrides global skip intro
+  ctx.startInput.setValue('12');
+  ctx.endInput.setValue('25');
+  assert.equal(ctx.introSkipSelect.disabled, true);
+  assert.equal(ctx.previewNote.textContent, 'Save as: Clips/Sample Video [12-25s].mkv');
+  assert.match(ctx.notes.map((n) => n.textContent).join(' '), /Manual clip overrides global intro skip/i);
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+  assert.equal('skipIntroOverride' in ctx.calls[2], false);
+  assert.deepEqual(ctx.calls[2].exportOptions, {
+    audioFormat: null,
+    trim: { start: 12, end: 25, mode: 'fast' }
+  });
+
+  // Non-matching domain, live item, and MSE item do not render Intro skip selector
+  const nonMatch = setupPanel({
+    item: {
+      kind: 'direct',
+      url: 'https://cdn.other.org/video.mp4',
+      pageUrl: 'https://other.org/watch',
+      ext: 'mp4'
+    },
+    settings: {
+      outputFormat: 'mp4',
+      skipIntroSec: 30,
+      skipIntroMode: 'fast',
+      skipIntroDomains: ['example.com']
+    }
+  });
+  assert.equal(nonMatch.introSkipSelect, null);
+
+  const liveItem = setupPanel({
+    item: {
+      kind: 'hls',
+      url: 'https://www.example.com/live.m3u8',
+      pageUrl: 'https://www.example.com/live',
+      isLive: true
+    },
+    settings: {
+      outputFormat: 'mp4',
+      skipIntroSec: 30,
+      skipIntroMode: 'fast',
+      skipIntroDomains: []
+    }
+  });
+  assert.equal(liveItem.introSkipSelect, null);
+
+  const mseItem = setupPanel({
+    item: {
+      kind: 'mse',
+      url: 'https://www.example.com/blob',
+      pageUrl: 'https://www.example.com/watch'
+    },
+    settings: {
+      outputFormat: 'mp4',
+      skipIntroSec: 30,
+      skipIntroMode: 'fast',
+      skipIntroDomains: []
+    }
+  });
+  assert.equal(mseItem.introSkipSelect, null);
+
+  // Offline Companion disables submit while global intro skip is active, re-enables when set to 'off'
+  const offlineSkip = setupPanel({
+    settings: {
+      outputFormat: 'mp4',
+      skipIntroSec: 20,
+      skipIntroMode: 'fast',
+      skipIntroDomains: []
+    },
+    companion: { connected: false, supportsAudioExport: false, supportsTrim: false, supportsOpenEndTrim: false }
+  });
+  assert.ok(offlineSkip.introSkipSelect);
+  assert.equal(offlineSkip.submitBtn.disabled, true);
+  assert.match(offlineSkip.notes.map((n) => n.textContent).join(' '), /skip intro requires the.*Companion/i);
+  offlineSkip.introSkipSelect.setValue('off', 'change');
+  assert.equal(offlineSkip.submitBtn.disabled, false);
+
+  // Connected Companion lacking supportsOpenEndTrim disables submit until switched to 'off'
+  const outdatedSkip = setupPanel({
+    settings: {
+      outputFormat: 'mp4',
+      skipIntroSec: 20,
+      skipIntroMode: 'fast',
+      skipIntroDomains: []
+    },
+    companion: { connected: true, supportsAudioExport: true, supportsTrim: true, supportsOpenEndTrim: false }
+  });
+  assert.equal(outdatedSkip.submitBtn.disabled, true);
+  assert.match(outdatedSkip.notes.map((n) => n.textContent).join(' '), /update.*FFmpeg Companion/i);
+  outdatedSkip.introSkipSelect.setValue('off', 'change');
+  assert.equal(outdatedSkip.submitBtn.disabled, false);
 });
 
 test('companion capability gating disables unsupported processing but keeps rename working', async () => {

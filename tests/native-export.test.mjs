@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { createCompanionSession, findBinary } from '../native-host/host.mjs';
-import { exportPlan } from '../native-host/export.mjs';
+import { exportPlan, readExport, checkResult } from '../native-host/export.mjs';
 
 test('audio copy recovery, direct ADTS handling, and accurate audio cuts from muxed inputs', () => {
   const source = {container:'direct',path:'fixture.direct',probe:{
@@ -253,6 +253,7 @@ describe('native-host export (M4A/MP3 + fast/precise trim)', () => {
       assert.equal(pong.type, 'pong');
       assert.equal(pong.supportsAudioExport, HAS_MEDIA_TOOLS);
       assert.equal(pong.supportsTrim, HAS_MEDIA_TOOLS);
+      assert.equal(pong.supportsOpenEndTrim, HAS_MEDIA_TOOLS);
       assert.equal(path.resolve(pong.downloadsDir), path.resolve(tmpDownloads));
     } finally {
       await harness.cleanup();
@@ -960,4 +961,204 @@ describe('native-host export (M4A/MP3 + fast/precise trim)', () => {
       await harness.cleanup();
     }
   });
+
+  test('readExport, exportPlan, and checkResult handle open-ended trim and autoSkipIntro fallback', () => {
+    assert.deepEqual(
+      readExport({ audioFormat: null, trim: { start: 10, end: null, mode: 'fast' } }),
+      { audioFormat: null, trim: { start: 10, end: null, mode: 'fast' } }
+    );
+    assert.deepEqual(
+      readExport({ audioFormat: null, trim: { start: 10, mode: 'precise', autoSkipIntro: false } }),
+      { audioFormat: null, trim: { start: 10, end: null, mode: 'precise' } }
+    );
+    assert.equal('autoSkipIntro' in readExport({ trim: { start: 2, end: 5, mode: 'fast' } }).trim, false);
+    assert.deepEqual(
+      readExport({ audioFormat: 'm4a', trim: { start: 10, end: null, mode: 'fast', autoSkipIntro: true } }),
+      { audioFormat: 'm4a', trim: { start: 10, end: null, mode: 'fast', autoSkipIntro: true } }
+    );
+    assert.throws(() => readExport({ trim: { start: 0, end: null, mode: 'fast' } }));
+    assert.throws(() => readExport({ trim: { start: 604801, end: null, mode: 'fast' } }));
+
+    const videoSrc = {
+      container: 'mp4', path: 'in.mp4', isConcatList: false,
+      probe: { streams: [{ codec_type: 'video', codec_name: 'h264' }, { codec_type: 'audio', codec_name: 'aac' }], format: { duration: 12.4 } }
+    };
+    const fastOpen = exportPlan({
+      videoInput: videoSrc, output: 'out.mp4', format: 'mp4', forceVideoTranscode: false,
+      options: { audioFormat: null, trim: { start: 3, end: null, mode: 'fast', autoSkipIntro: true } }
+    });
+    assert.equal(fastOpen.skippedTrim, false);
+    assert.equal(fastOpen.inputDuration, 12.4);
+    assert.ok(fastOpen.args.indexOf('-ss') < fastOpen.args.indexOf('-i'));
+    assert.equal(fastOpen.args.includes('-t'), false);
+
+    const preciseOpen = exportPlan({
+      videoInput: videoSrc, output: 'out.mp4', format: 'mp4', forceVideoTranscode: false,
+      options: { audioFormat: null, trim: { start: 3, end: null, mode: 'precise' } }
+    });
+    assert.equal(preciseOpen.skippedTrim, false);
+    assert.ok(preciseOpen.args.indexOf('-ss') > preciseOpen.args.indexOf('-i'));
+    assert.equal(preciseOpen.args.includes('-t'), false);
+
+    const skipped = exportPlan({
+      videoInput: videoSrc, output: 'out.mp4', format: 'mp4', forceVideoTranscode: false,
+      options: { audioFormat: null, trim: { start: 15, end: null, mode: 'fast', autoSkipIntro: true } }
+    });
+    assert.equal(skipped.skippedTrim, true);
+    assert.equal(skipped.inputDuration, 12.4);
+    assert.equal(skipped.args.includes('-ss'), false);
+    assert.equal(skipped.args.includes('-t'), false);
+    assert.deepEqual(skipped.warnings, ['Skipped intro cut (15s) because video is only 12.4s long; saved uncut.']);
+
+    assert.throws(() => exportPlan({
+      videoInput: videoSrc, output: 'out.mp4', format: 'mp4', forceVideoTranscode: false,
+      options: { audioFormat: null, trim: { start: 15, end: null, mode: 'fast' } }
+    }), /outside the source duration/);
+
+    const goodProbe = { format: { duration: 12.4 }, streams: [{ codec_type: 'video' }] };
+    assert.doesNotThrow(() => checkResult(
+      goodProbe,
+      { audioFormat: null, trim: { start: 15, end: null, mode: 'precise', autoSkipIntro: true } },
+      false,
+      { inputDuration: 12.4, skippedTrim: true }
+    ));
+    assert.throws(() => checkResult(
+      { format: { duration: 5 }, streams: [{ codec_type: 'video' }] },
+      { audioFormat: null, trim: { start: 3, end: null, mode: 'precise' } },
+      false,
+      { inputDuration: 12.4, skippedTrim: false }
+    ), /Output duration/);
+    assert.doesNotThrow(() => checkResult(
+      { format: { duration: 5 }, streams: [{ codec_type: 'video' }] },
+      { audioFormat: null, trim: { start: 3, end: null, mode: 'precise' } },
+      false,
+      { inputDuration: null, skippedTrim: false }
+    ));
+  });
+
+  test(
+    'real FFmpeg open-ended trim cuts to end and autoSkipIntro saves short videos uncut with warning',
+    { skip: !HAS_MEDIA_TOOLS ? 'ffmpeg/ffprobe unavailable' : false },
+    async () => {
+      // 1. Open-ended fast autoSkipIntro on 6s video (start: 2s -> ~4s)
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('open_fast');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'open_fast.mp4',
+            subfolder: 'OpenEnd',
+            outputFormat: 'mp4',
+            videoContainer: 'mp4',
+            hasAudio: false,
+            exportOptions: { audioFormat: null, trim: { start: 2, end: null, mode: 'fast', autoSkipIntro: true } }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, fixtures.muxed6sMp4, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, JSON.stringify(replies));
+          const dur = getDuration(await probeMedia(done.outputPath));
+          assert.ok(dur >= 3.2 && dur <= 5.2, `Expected ~4s open-ended fast cut, got ${dur}`);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+
+      // 2. Open-ended precise cut on 6s video (start: 2.25s -> ~3.75s)
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('open_precise');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'open_precise.mp4',
+            subfolder: 'OpenEnd',
+            outputFormat: 'mp4',
+            videoContainer: 'mp4',
+            hasAudio: false,
+            exportOptions: { audioFormat: null, trim: { start: 2.25, end: null, mode: 'precise', autoSkipIntro: true } }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, fixtures.muxed6sMp4, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, JSON.stringify(replies));
+          const dur = getDuration(await probeMedia(done.outputPath));
+          assert.ok(Math.abs(dur - 3.75) < 0.4, `Expected ~3.75s open-ended precise cut, got ${dur}`);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+
+      // 3. Short 3s video with autoSkipIntro 10s -> saved uncut (~3s) with exact warning
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('skip_short_vid');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'short_vid.mp4',
+            subfolder: 'OpenEnd',
+            outputFormat: 'mp4',
+            videoContainer: 'mp4',
+            hasAudio: false,
+            exportOptions: { audioFormat: null, trim: { start: 10, end: null, mode: 'fast', autoSkipIntro: true } }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, fixtures.muxed3sMp4, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, JSON.stringify(replies));
+          const dur = getDuration(await probeMedia(done.outputPath));
+          assert.ok(dur >= 2.7 && dur <= 3.3, `Expected uncut ~3s video, got ${dur}`);
+          assert.ok(done.warnings.some((w) => /^Skipped intro cut \(10s\) because video is only 3(\.\d)?s long; saved uncut\.$/.test(w)),
+            `Expected uncut warning, got ${JSON.stringify(done.warnings)}`);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+
+      // 4. Short 3s video audio export with autoSkipIntro 10s -> saved uncut M4A (~3s) with warning
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('skip_short_aud');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'short_aud.mp4',
+            subfolder: 'OpenEnd',
+            outputFormat: 'mp4',
+            videoContainer: 'mp4',
+            hasAudio: false,
+            exportOptions: { audioFormat: 'm4a', trim: { start: 10, end: null, mode: 'precise', autoSkipIntro: true } }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, fixtures.muxed3sMp4, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, JSON.stringify(replies));
+          assert.equal(path.extname(done.filename).toLowerCase(), '.m4a');
+          const probe = await probeMedia(done.outputPath);
+          assert.equal(probe.streams.filter((s) => s.codec_type === 'video').length, 0);
+          assert.equal(probe.streams.filter((s) => s.codec_type === 'audio' && s.codec_name === 'aac').length, 1);
+          const dur = getDuration(probe);
+          assert.ok(dur >= 2.7 && dur <= 3.3, `Expected uncut ~3s M4A, got ${dur}`);
+          assert.ok(done.warnings.some((w) => /^Skipped intro cut \(10s\) because video is only 3(\.\d)?s long; saved uncut\.$/.test(w)),
+            `Expected uncut warning, got ${JSON.stringify(done.warnings)}`);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+    }
+  );
 });

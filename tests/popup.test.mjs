@@ -252,6 +252,9 @@ class FakeDocument {
       'opt-subtitle-mode': 'select',
       'opt-subtitle-lang': 'input',
       'opt-subfolder': 'input',
+      'opt-skip-intro-sec': 'input',
+      'opt-skip-intro-mode': 'select',
+      'opt-skip-intro-domains': 'input',
       'opt-save-as': 'input',
       'opt-auto-reload': 'input',
       'opt-filename-template': 'input',
@@ -321,6 +324,16 @@ class FakeDocument {
     this.getElementById('opt-min-size-mb').value = '0';
     this.getElementById('opt-hide-ads').checked = false;
     this.getElementById('opt-history-enabled').checked = false;
+
+    for (const [v, label] of [['fast', 'Fast (keyframe)'], ['precise', 'Precise (re-encode)']]) {
+      const opt = this.createElement('option');
+      opt.value = v;
+      opt.textContent = label;
+      this.getElementById('opt-skip-intro-mode').appendChild(opt);
+    }
+    this.getElementById('opt-skip-intro-sec').value = '0';
+    this.getElementById('opt-skip-intro-mode').value = 'fast';
+    this.getElementById('opt-skip-intro-domains').value = '';
 
     this.getElementById('opt-auto-reload').checked = true;
     this.getElementById('opt-save-as').checked = false;
@@ -498,6 +511,9 @@ test('popup.html contains all smart settings controls with conservative defaults
     'opt-subtitle-mode',
     'opt-subtitle-lang',
     'opt-subfolder',
+    'opt-skip-intro-sec',
+    'opt-skip-intro-mode',
+    'opt-skip-intro-domains',
     'opt-save-as',
     'opt-auto-reload',
     'settings-hint',
@@ -517,6 +533,9 @@ test('popup.html contains all smart settings controls with conservative defaults
   assert.doesNotMatch(popupHtml, /Max concurrent/);
   assert.match(popupHtml, /browser-saved files/i);
   assert.match(popupHtml, /id="opt-subfolder"[^>]*value="FreeVideoDownloader"/);
+  assert.match(popupHtml, /id="opt-skip-intro-sec"[^>]*min="0"[^>]*max="3600"[^>]*step="1"[^>]*value="0"/);
+  assert.match(popupHtml, /id="opt-skip-intro-mode"/);
+  assert.match(popupHtml, /id="opt-skip-intro-domains"[^>]*placeholder="All sites if blank \(e\.g\. example\.com\)"/);
   assert.match(popupCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
 });
 
@@ -587,6 +606,9 @@ test('settings load, save, validate safely, and never report false Saved', async
       saveAs: false,
       subfolder: 'My Clips/Week 1',
       autoReload: true,
+      skipIntroSec: 0,
+      skipIntroMode: 'fast',
+      skipIntroDomains: [],
       historyEnabled: false,
       filenameTemplate: '',
       organizeBy: 'none',
@@ -2033,6 +2055,89 @@ test('history refreshes on local downloadHistory change and confirms CLEAR_HISTO
   }
 });
 
+test('skip intro settings validate, persist, disable mode at 0, and show offline warning', async () => {
+  const fx = await loadPopupFixture({
+    initialState: {
+      companion: { connected: false },
+      settings: {
+        maxConcurrent: 2,
+        maxHeight: 0,
+        outputFormat: 'mp4',
+        audioLanguage: '',
+        subtitleMode: 'off',
+        subtitleLanguage: '',
+        saveAs: false,
+        subfolder: 'FreeVideoDownloader',
+        autoReload: true,
+        skipIntroSec: 0,
+        skipIntroMode: 'fast',
+        skipIntroDomains: []
+      }
+    }
+  });
+
+  try {
+    const { doc, sentMessages } = fx;
+    const secInput = doc.getElementById('opt-skip-intro-sec');
+    const modeSelect = doc.getElementById('opt-skip-intro-mode');
+    const domainsInput = doc.getElementById('opt-skip-intro-domains');
+    const hint = doc.getElementById('settings-hint');
+
+    assert.equal(secInput.value, '0');
+    assert.equal(modeSelect.value, 'fast');
+    assert.equal(modeSelect.disabled, true);
+    assert.equal(domainsInput.value, '');
+
+    // Out-of-range seconds rejected locally
+    secInput.value = '3601';
+    await secInput.dispatch('change');
+    assert.equal(sentMessages.filter((m) => m.type === 'SAVE_SETTINGS').length, 0);
+    assert.match(hint.textContent, /0 and 3600/);
+
+    secInput.value = '-5';
+    await secInput.dispatch('change');
+    assert.equal(sentMessages.filter((m) => m.type === 'SAVE_SETTINGS').length, 0);
+    assert.match(hint.textContent, /0 and 3600/);
+
+    // Invalid domain rejected locally
+    secInput.value = '45';
+    domainsInput.value = '*.bad.example';
+    await domainsInput.dispatch('change');
+    assert.equal(sentMessages.filter((m) => m.type === 'SAVE_SETTINGS').length, 0);
+    assert.match(hint.textContent, /skip intro site/i);
+
+    // Valid save enables mode, normalizes domains, and shows honest offline Companion warning
+    domainsInput.value = 'www.Example.com, sub.site.org';
+    modeSelect.value = 'precise';
+    await modeSelect.dispatch('change');
+
+    const saveMsg = sentMessages.filter((m) => m.type === 'SAVE_SETTINGS').at(-1);
+    assert.equal(saveMsg.settings.skipIntroSec, 45);
+    assert.equal(saveMsg.settings.skipIntroMode, 'precise');
+    assert.deepEqual(saveMsg.settings.skipIntroDomains, ['example.com', 'sub.site.org']);
+    assert.equal(modeSelect.disabled, false);
+    assert.equal(hint.hidden, false);
+    assert.ok(hint.classList.contains('is-warn'));
+    assert.equal(
+      hint.textContent,
+      'Skip intro requires the FFmpeg Companion. Matching downloads will stop until it is connected.'
+    );
+    assert.equal(
+      doc.getElementById('status-message').textContent,
+      'Skip intro requires the FFmpeg Companion. Matching downloads will stop until it is connected.'
+    );
+
+    // Re-rendering with connected Companion clears offline warning
+    fx.setState({
+      companion: { connected: true, supportsOpenEndTrim: true }
+    });
+    await fx.emitStorageChange({ tabMedia: { newValue: {} } }, 'session');
+    assert.equal(hint.hidden, true);
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test('More disclosure mounts export panel only for non-DRM direct/HLS/DASH and refreshes snapshots', async () => {
   const fx = await loadPopupFixture({
     initialState: {
@@ -2068,14 +2173,29 @@ test('More disclosure mounts export panel only for non-DRM direct/HLS/DASH and r
     const afterPanel = exportMount.children[0];
     assert.notEqual(afterPanel, beforePanel);
 
+    // Refreshing supportsOpenEndTrim or skipIntro settings also refreshes open clean panel
+    fx.setState({
+      companion: { connected: true, supportsAudioExport: true, supportsTrim: true, supportsOpenEndTrim: true },
+      settings: {
+        ...fx.getState().settings,
+        skipIntroSec: 25,
+        skipIntroMode: 'fast',
+        skipIntroDomains: []
+      }
+    });
+    await fx.emitStorageChange({ tabMedia: { newValue: {} } }, 'session');
+    const skipPanel = exportMount.children[0];
+    assert.notEqual(skipPanel, afterPanel);
+    assert.ok(skipPanel.queryOne((el) => el.dataset.field === 'intro-skip'));
+
     // When user is actively focused inside export panel, updates must NOT reset it
-    const panelInput = afterPanel.queryOne((el) => el.tagName === 'INPUT');
+    const panelInput = skipPanel.queryOne((el) => el.tagName === 'INPUT');
     assert.ok(panelInput);
     panelInput.focus();
     panelInput.value = 'My Custom Name';
-    fx.setState({ companion: { connected: true, supportsAudioExport: false, supportsTrim: false } });
+    fx.setState({ companion: { connected: true, supportsAudioExport: false, supportsTrim: false, supportsOpenEndTrim: false } });
     await fx.emitStorageChange({ tabMedia: { newValue: {} } }, 'session');
-    assert.equal(exportMount.children[0], afterPanel);
+    assert.equal(exportMount.children[0], skipPanel);
     assert.equal(panelInput.value, 'My Custom Name');
   } finally {
     fx.cleanup();

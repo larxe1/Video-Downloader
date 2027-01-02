@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeSettings, planTracks } from '../background/download-policy.js';
+import { defaults, normalizeSettings, planTracks, readSettings, shouldApplySkipIntro } from '../background/download-policy.js';
 import { parseM3u8 } from '../background/media-utils.js';
 
 const master = parseM3u8(`#EXTM3U
@@ -56,4 +56,39 @@ test('DASH honors lower bitrate language and explicit track; missing subtitles d
   assert.equal(missing.subtitle, undefined);
   assert.match(missing.warnings.join(' '), /subtitles unavailable/);
   assert.throws(() => planTracks('dash',{videoTracks:[parsed.videoTracks[0]]},{},pref),/resolution limit/);
+});
+
+test('skipIntro settings normalize, validate, recover safely, and match domains accurately', () => {
+  assert.equal(defaults.skipIntroSec, 0);
+  assert.equal(defaults.skipIntroMode, 'fast');
+  assert.deepEqual(defaults.skipIntroDomains, []);
+
+  const normalized = normalizeSettings({
+    skipIntroSec: 12.5,
+    skipIntroMode: 'precise',
+    skipIntroDomains: [' WWW.Example.COM ', 'example.com', 'sub.Test.org']
+  });
+  assert.equal(normalized.skipIntroSec, 12.5);
+  assert.equal(normalized.skipIntroMode, 'precise');
+  assert.deepEqual(normalized.skipIntroDomains, ['example.com', 'sub.test.org']);
+  assert.equal(normalizeSettings({ skipIntroMode: 'turbo' }).skipIntroMode, 'fast');
+
+  for (const badSec of [-1, 3601, Number.NaN, Number.POSITIVE_INFINITY, '10']) {
+    assert.throws(() => normalizeSettings({ skipIntroSec: badSec }), /0 and 3600/);
+    assert.equal(readSettings({ skipIntroSec: badSec }).skipIntroSec, 0);
+  }
+  for (const badDomains of [['*.example.com'], ['https://example.com/v'], ['bad host'], ['a'.repeat(64) + '.com']]) {
+    assert.throws(() => normalizeSettings({ skipIntroDomains: badDomains }), /domain/i);
+    assert.deepEqual(readSettings({ skipIntroDomains: badDomains }).skipIntroDomains, []);
+  }
+  assert.throws(() => normalizeSettings({ skipIntroDomains: Array.from({ length: 101 }, (_, i) => `d${i}.test`) }));
+
+  assert.equal(shouldApplySkipIntro({ skipIntroSec: 0, skipIntroDomains: [] }, 'https://example.com/v'), false);
+  assert.equal(shouldApplySkipIntro({ skipIntroSec: 10, skipIntroDomains: [] }, ''), true);
+  const scoped = { skipIntroSec: 10, skipIntroDomains: ['www.youtube.com', 'vimeo.com'] };
+  assert.equal(shouldApplySkipIntro(scoped, 'https://www.YouTube.com/watch?v=1'), true);
+  assert.equal(shouldApplySkipIntro(scoped, 'https://m.youtube.com/watch?v=1'), true);
+  assert.equal(shouldApplySkipIntro(scoped, 'player.vimeo.com'), true);
+  assert.equal(shouldApplySkipIntro(scoped, 'https://notyoutube.com/watch?v=1'), false);
+  assert.equal(shouldApplySkipIntro(scoped, ''), false);
 });

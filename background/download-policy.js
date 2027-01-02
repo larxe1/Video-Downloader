@@ -5,7 +5,8 @@ export const defaults = {
   minDuration: 0, minSizeMB: 0, hiddenDomains: [], hideAds: false,
   subfolder: 'FreeVideoDownloader', saveAs: false, autoReload: true,
   maxConcurrent: 2, maxHeight: 0, audioLanguage: '', outputFormat: 'mp4',
-  subtitleLanguage: '', subtitleMode: 'off'
+  subtitleLanguage: '', subtitleMode: 'off',
+  skipIntroSec: 0, skipIntroMode: 'fast', skipIntroDomains: []
 };
 
 function language(value) {
@@ -16,13 +17,54 @@ function language(value) {
   return tag;
 }
 
-export function normalizeSettings(input) {
-  const s = { ...defaults, ...input };
-  const hosts = Array.isArray(s.hiddenDomains)
-    ? [...new Set(s.hiddenDomains.map(host => String(host).trim().toLowerCase()).filter(Boolean))] : [];
+function normalizeDomains(raw, { stripWww = false } = {}) {
+  const hosts = Array.isArray(raw)
+    ? [...new Set(raw.map(host => {
+      const normalized = String(host).trim().toLowerCase();
+      return stripWww ? normalized.replace(/^www\./, '') : normalized;
+    }).filter(Boolean))] : [];
   if (hosts.length > 100 || hosts.some(host => host.length > 253 ||
       host.split('.').some(part => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)))) {
     throw new Error('Enter up to 100 domain names without paths, such as example.com.');
+  }
+  return hosts;
+}
+
+function normalizeHost(siteOrUrl) {
+  const raw = String(siteOrUrl || '').trim();
+  if (!raw) return '';
+  let host = raw;
+  if (raw.includes('://')) {
+    try {
+      host = new URL(raw).hostname;
+    } catch {
+      return '';
+    }
+  }
+  return host.trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
+}
+
+export function shouldApplySkipIntro(settings, siteOrUrl) {
+  const sec = Number(settings?.skipIntroSec);
+  if (!(sec > 0)) return false;
+  const rawDomains = Array.isArray(settings?.skipIntroDomains) ? settings.skipIntroDomains : [];
+  const domains = rawDomains
+    .map(d => normalizeHost(d))
+    .filter(Boolean);
+  if (!domains.length) return true;
+  const host = normalizeHost(siteOrUrl);
+  if (!host) return false;
+  return domains.some(d => host === d || host.endsWith('.' + d));
+}
+
+export function normalizeSettings(input) {
+  const s = { ...defaults, ...input };
+  const hosts = normalizeDomains(s.hiddenDomains);
+  const skipIntroDomains = normalizeDomains(s.skipIntroDomains, { stripWww: true });
+  const skipIntroSec = s.skipIntroSec == null ? 0 : s.skipIntroSec;
+  if (typeof skipIntroSec !== 'number' || !Number.isFinite(skipIntroSec) ||
+      skipIntroSec < 0 || skipIntroSec > 3600) {
+    throw new Error('Enter an intro skip duration between 0 and 3600 seconds.');
   }
   const subfolder = String(s.subfolder || '').trim().replace(/\\/g, '/');
   if (subfolder && (subfolder.length > 120 || subfolder.split('/').some(part =>
@@ -40,14 +82,17 @@ export function normalizeSettings(input) {
     maxHeight: [720, 1080, 2160].includes(s.maxHeight) ? s.maxHeight : 0,
     outputFormat: s.outputFormat === 'mkv' ? 'mkv' : 'mp4',
     audioLanguage: language(s.audioLanguage), subtitleLanguage: language(s.subtitleLanguage),
-    subtitleMode: ['sidecar', 'embed'].includes(s.subtitleMode) ? s.subtitleMode : 'off'
+    subtitleMode: ['sidecar', 'embed'].includes(s.subtitleMode) ? s.subtitleMode : 'off',
+    skipIntroSec,
+    skipIntroMode: ['fast', 'precise'].includes(s.skipIntroMode) ? s.skipIntroMode : 'fast',
+    skipIntroDomains
   };
 }
 
 // Read older saves tolerantly, without weakening validation of new settings.
 export function readSettings(input) {
   const values = { ...defaults, ...input };
-  for (const field of ['subfolder','audioLanguage','subtitleLanguage','hiddenDomains','filenameTemplate']) {
+  for (const field of ['subfolder','audioLanguage','subtitleLanguage','hiddenDomains','filenameTemplate','skipIntroSec','skipIntroDomains']) {
     try {
       normalizeSettings({ [field]: values[field] });
     } catch {

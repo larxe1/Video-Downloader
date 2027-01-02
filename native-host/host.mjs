@@ -874,7 +874,8 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             supportsMkv: true,
             supportsSubtitles: true,
             supportsAudioExport: Boolean(ffmpegPath && ffprobePath),
-            supportsTrim: Boolean(ffmpegPath && ffprobePath)
+            supportsTrim: Boolean(ffmpegPath && ffprobePath),
+            supportsOpenEndTrim: Boolean(ffmpegPath && ffprobePath)
           });
           return;
         }
@@ -1104,6 +1105,8 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
           let activeWarnings = [];
           let usedVideoCopy = false;
           let usedAudioCopy = false;
+          let planInputDuration = null;
+          let planSkippedTrim = false;
           let usedSubtitle = Boolean(subtitleInput);
           let retriedTranscode = false;
           let subtitleEmbedded = false;
@@ -1124,6 +1127,8 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             activeWarnings = attempt.warnings;
             usedVideoCopy = attempt.videoCopyUsed;
             usedAudioCopy = attempt.audioCopyUsed === true;
+            planInputDuration = attempt.inputDuration ?? null;
+            planSkippedTrim = attempt.skippedTrim === true;
             usedSubtitle = Boolean(withSubtitle && subtitleInput);
             await spawnTracked(job, ffmpegPath, attempt.args, { redactStderr: usedSubtitle });
           };
@@ -1182,7 +1187,10 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
           if (job.exportOptions) {
             const output = await probeFile(job, ffprobePath, target.partPath);
             if (job.cancelled) return;
-            checkResult(output, job.exportOptions, usedVideoCopy);
+            checkResult(output, job.exportOptions, usedVideoCopy, {
+              inputDuration: planInputDuration,
+              skippedTrim: planSkippedTrim
+            });
           } else if ((!retriedTranscode && usedVideoCopy) || usedSubtitle) {
             let outProbe = await probeFile(job, ffprobePath, target.partPath);
             if (job.cancelled) return;

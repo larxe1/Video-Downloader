@@ -1756,3 +1756,20 @@ test('offscreen.js OFFSCREEN_DOWNLOAD_DIRECT rejects bad URL, 206, HTML, truncat
     env.dispose();
   }
 });
+
+test('validateExportOptions accepts open-ended trim and preserves autoSkipIntro only when truthy', () => {
+  assert.deepEqual(
+    validateExportOptions({ audioFormat: null, trim: { start: 12, end: null, mode: 'fast' } }),
+    { audioFormat: null, trim: { start: 12, end: null, mode: 'fast' }, hasProcessing: true }
+  );
+  const withDefaultMode = validateExportOptions({ trim: { start: 5, autoSkipIntro: false } });
+  assert.deepEqual(withDefaultMode, { audioFormat: null, trim: { start: 5, end: null, mode: 'fast' }, hasProcessing: true });
+  assert.equal('autoSkipIntro' in withDefaultMode.trim, false);
+  assert.deepEqual(
+    validateExportOptions({ audioFormat: 'mp3', trim: { start: 8, end: null, mode: 'precise', autoSkipIntro: true } }),
+    { audioFormat: 'mp3', trim: { start: 8, end: null, mode: 'precise', autoSkipIntro: true }, hasProcessing: true }
+  );
+  assert.throws(() => validateExportOptions({ trim: { start: 0, end: null, mode: 'fast' } }), /start time/i);
+  assert.throws(() => validateExportOptions({ trim: { start: 604801, end: null, mode: 'fast' } }), /start time/i);
+  assert.throws(() => validateExportOptions({ trim: { start: 0, end: 604801, mode: 'fast' } }), /end time/i);
+});
