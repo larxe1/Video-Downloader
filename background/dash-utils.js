@@ -3,6 +3,8 @@
  * so it runs identically in MV3 Service Workers, Offscreen documents, and Node tests.
  */
 
+import { buildQualityDetailLabel, formatCodecFamily } from './media-utils.js';
+
 const DRM_SCHEME_UUIDS = new Map([
   ['edef8ba9-79d6-4ace-a3c8-27dcd51d21ed', 'Widevine'],
   ['9a04f079-9840-4286-ab92-e65be0885f95', 'PlayReady'],
@@ -543,6 +545,80 @@ function parseSubtitleRole(adapt, rep) {
 }
 
 /**
+ * Parse a DASH frameRate attribute (e.g. "60", "29.97", "60000/1001") into a number rounded to 2 decimals.
+ * @param {string|null|undefined} raw
+ * @returns {number|null}
+ */
+function parseDashFrameRate(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const frac = trimmed.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
+  let value = NaN;
+  if (frac) {
+    const num = Number(frac[1]);
+    const den = Number(frac[2]);
+    if (den > 0) value = num / den;
+  } else {
+    value = Number(trimmed);
+  }
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Detect HDR signaling from DASH SupplementalProperty / EssentialProperty nodes.
+ * Checks CICP TransferCharacteristics 16 (PQ) / 18 (HLG) or ColourPrimaries 9 (BT.2020).
+ * @param {Array<object>} propNodes
+ * @returns {boolean}
+ */
+function detectDashHdr(propNodes) {
+  for (const prop of propNodes) {
+    const scheme = (prop.attrs?.schemeIdUri || '').trim().toLowerCase();
+    const val = (prop.attrs?.value || '').trim();
+    if (!scheme || !val) continue;
+    if (
+      (scheme.includes('transfercharacteristics') && (val === '16' || val === '18')) ||
+      ((scheme.includes('colourprimaries') || scheme.includes('colorprimaries')) && val === '9')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Parse AudioChannelConfiguration elements on a Representation or AdaptationSet.
+ * @param {object} adapt
+ * @param {object} rep
+ * @returns {number|null}
+ */
+function parseDashAudioChannels(adapt, rep) {
+  const configs = getChildren(rep, 'AudioChannelConfiguration')
+    .concat(getChildren(adapt, 'AudioChannelConfiguration'));
+  for (const cfg of configs) {
+    const scheme = (cfg.attrs?.schemeIdUri || '').trim().toLowerCase();
+    const rawVal = String(cfg.attrs?.value || '').trim();
+    if (!rawVal) continue;
+    if (scheme.includes('dolby') && /^[0-9a-f]{4}$/i.test(rawVal)) {
+      let bits = Number.parseInt(rawVal, 16);
+      let count = 0;
+      while (bits > 0) {
+        count += bits & 1;
+        bits >>= 1;
+      }
+      if (count > 0) return count;
+      continue;
+    }
+    if (/^\d+$/.test(rawVal)) {
+      const n = Number.parseInt(rawVal, 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return null;
+}
+
+/**
  * Parse a DASH .mpd XML manifest into structured video/audio/subtitle tracks and DRM metadata.
  * @param {string} xmlText
  * @param {string} baseUrl
@@ -779,12 +855,33 @@ export function parseMpd(xmlText, baseUrl) {
           const qualityLabel = height
             ? `${height}p`
             : (bandwidth ? `${Math.round(bandwidth / 1000)} kbps` : 'Stream');
+          const frameRate = parseDashFrameRate(rep.attrs.frameRate || adapt.attrs.frameRate || '');
+          const hdrProps = getChildren(adapt, 'SupplementalProperty')
+            .concat(
+              getChildren(adapt, 'EssentialProperty'),
+              getChildren(rep, 'SupplementalProperty'),
+              getChildren(rep, 'EssentialProperty')
+            );
+          const hdr = detectDashHdr(hdrProps);
+          const codecFamily = formatCodecFamily(codecs);
+          const detailLabel = buildQualityDetailLabel({
+            height,
+            frameRate,
+            hdr,
+            codecFamily,
+            bandwidth,
+            qualityLabel
+          });
           videoTracks.push({
             id,
             width,
             height,
+            frameRate,
+            hdr,
+            codecFamily,
             bandwidth,
             qualityLabel,
+            detailLabel,
             codecs,
             mimeType: mimeType || `video/${container}`,
             container,
@@ -796,6 +893,7 @@ export function parseMpd(xmlText, baseUrl) {
             id,
             lang: rep.attrs.lang || adaptLang || '',
             bandwidth,
+            channels: parseDashAudioChannels(adapt, rep),
             codecs,
             mimeType: mimeType || `audio/${container}`,
             container,

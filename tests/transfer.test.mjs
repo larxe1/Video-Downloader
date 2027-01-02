@@ -1773,3 +1773,18 @@ test('validateExportOptions accepts open-ended trim and preserves autoSkipIntro 
   assert.throws(() => validateExportOptions({ trim: { start: 604801, end: null, mode: 'fast' } }), /start time/i);
   assert.throws(() => validateExportOptions({ trim: { start: 0, end: 604801, mode: 'fast' } }), /end time/i);
 });
+
+test('validateExportOptions accepts smart trim mode and optional encodeQuality without changing balanced shape', () => {
+  assert.deepEqual(
+    validateExportOptions({ audioFormat: null, trim: { start: 3, end: 15, mode: 'smart' } }),
+    { audioFormat: null, trim: { start: 3, end: 15, mode: 'smart' }, hasProcessing: true }
+  );
+  const balanced = validateExportOptions({ audioFormat: null, trim: { start: 3, end: null, mode: 'smart' }, encodeQuality: 'balanced' });
+  assert.deepEqual(balanced, { audioFormat: null, trim: { start: 3, end: null, mode: 'smart' }, hasProcessing: true });
+  assert.equal('encodeQuality' in balanced, false);
+
+  const high = validateExportOptions({ audioFormat: null, trim: { start: 3, end: 15, mode: 'smart' }, encodeQuality: 'high' });
+  assert.deepEqual(high, { audioFormat: null, trim: { start: 3, end: 15, mode: 'smart' }, encodeQuality: 'high', hasProcessing: true });
+
+  assert.throws(() => validateExportOptions({ audioFormat: 'mp3', encodeQuality: 'lossless' }), /encode quality/i);
+});

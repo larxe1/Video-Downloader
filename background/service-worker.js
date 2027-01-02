@@ -17,6 +17,7 @@ import {
   getHlsAssetGroupKey,
   getNameFromUrl,
   isGenericTitle,
+  parseContentDispositionFilename,
   parseContentRangeTotal,
   parseM3u8,
   reconcileHlsItems,
@@ -388,9 +389,10 @@ async function getSettings() {
   return readSettings(data[STORAGE_KEYS.SETTINGS]);
 }
 
-function chooseBetterTitle(incoming, existing, pageUrl = '') {
-  const cleanIncoming = cleanVideoTitle(incoming, { pageUrl });
-  const cleanExisting = cleanVideoTitle(existing, { pageUrl });
+function chooseBetterTitle(incoming, existing, pageUrl = '', siteName = '') {
+  const opts = siteName ? { pageUrl, siteName } : { pageUrl };
+  const cleanIncoming = cleanVideoTitle(incoming, opts);
+  const cleanExisting = cleanVideoTitle(existing, opts);
   const incomingUsable = Boolean(cleanIncoming) && !isGenericTitle(cleanIncoming);
   const existingUsable = Boolean(cleanExisting) && !isGenericTitle(cleanExisting);
 
@@ -399,19 +401,78 @@ function chooseBetterTitle(incoming, existing, pageUrl = '') {
   return cleanIncoming || cleanExisting || '';
 }
 
-function sanitizeActiveMeta(meta, pageUrl = '') {
+function mergeFrameThumbnail(incoming, existing) {
+  const nextThumb = sanitizeThumbnailUrl(incoming?.frameThumbnail);
+  const prevThumb = sanitizeThumbnailUrl(existing?.frameThumbnail);
+  const nextIntro = Boolean(incoming?.isIntroFrame);
+  const prevIntro = Boolean(existing?.isIntroFrame);
+  const nextTime = typeof incoming?.frameTimeSec === 'number' && Number.isFinite(incoming.frameTimeSec)
+    ? incoming.frameTimeSec
+    : undefined;
+  const prevTime = typeof existing?.frameTimeSec === 'number' && Number.isFinite(existing.frameTimeSec)
+    ? existing.frameTimeSec
+    : undefined;
+
+  let frameThumbnail = prevThumb || null;
+  let isIntroFrame = prevThumb ? prevIntro : false;
+  let frameTimeSec = prevThumb ? prevTime : undefined;
+
+  if (nextThumb) {
+    if (!prevThumb) {
+      frameThumbnail = nextThumb;
+      isIntroFrame = nextIntro;
+      frameTimeSec = nextTime;
+    } else if (prevIntro && !nextIntro) {
+      // Post-intro valid frame ALWAYS replaces an intro frame.
+      frameThumbnail = nextThumb;
+      isIntroFrame = false;
+      frameTimeSec = nextTime;
+    } else if (!prevIntro && nextIntro) {
+      // Intro frame NEVER overwrites an existing valid post-intro frame.
+      frameThumbnail = prevThumb;
+      isIntroFrame = false;
+      frameTimeSec = prevTime;
+    } else {
+      frameThumbnail = nextThumb;
+      isIntroFrame = nextIntro;
+      frameTimeSec = nextTime ?? prevTime;
+    }
+  } else if (prevThumb) {
+    frameThumbnail = prevThumb;
+    isIntroFrame = prevIntro;
+    frameTimeSec = prevTime;
+  } else {
+    frameThumbnail = null;
+    isIntroFrame = false;
+    frameTimeSec = nextTime ?? prevTime;
+  }
+
+  const result = { frameThumbnail };
+  if (typeof incoming?.isIntroFrame === 'boolean' || typeof existing?.isIntroFrame === 'boolean' || isIntroFrame) {
+    result.isIntroFrame = isIntroFrame;
+  }
+  if (frameTimeSec !== undefined) {
+    result.frameTimeSec = frameTimeSec;
+  }
+  return result;
+}
+
+function sanitizeActiveMeta(meta, pageUrl = '', siteName = '') {
   if (!meta || typeof meta !== 'object') return null;
-  const cleanedTitle = meta.title ? cleanVideoTitle(meta.title, { pageUrl }) : '';
+  const opts = siteName ? { pageUrl, siteName } : { pageUrl };
+  const cleanedTitle = meta.title ? cleanVideoTitle(meta.title, opts) : '';
+  const frameInfo = mergeFrameThumbnail(meta, null);
   return {
     ...meta,
     ...(cleanedTitle ? { title: cleanedTitle } : { title: '' }),
     poster: sanitizeThumbnailUrl(meta.poster),
-    frameThumbnail: sanitizeThumbnailUrl(meta.frameThumbnail)
+    ...frameInfo
   };
 }
 
-function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '') {
-  const title = chooseBetterTitle(videoInfo?.title, pageTitle, tabUrl);
+function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '', siteName = '') {
+  const title = chooseBetterTitle(videoInfo?.title, pageTitle, tabUrl, siteName);
+  const frameInfo = mergeFrameThumbnail(videoInfo, null);
   const classified = classifyMediaRequest({
     url: videoInfo.url,
     contentType: videoInfo.mimeType || ''
@@ -433,7 +494,7 @@ function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '') {
       duration: videoInfo.duration ?? null,
       isPlaying: Boolean(videoInfo.isPlaying),
       poster: sanitizeThumbnailUrl(videoInfo.poster),
-      frameThumbnail: sanitizeThumbnailUrl(videoInfo.frameThumbnail),
+      ...frameInfo,
       title,
       referer: tabUrl || '',
       origin: safeOriginFromUrl(tabUrl),
@@ -462,7 +523,7 @@ function buildDomMediaItem(videoInfo, pageTitle, tabUrl = '') {
     duration: videoInfo.duration ?? null,
     isPlaying: Boolean(videoInfo.isPlaying),
     poster: sanitizeThumbnailUrl(videoInfo.poster),
-    frameThumbnail: sanitizeThumbnailUrl(videoInfo.frameThumbnail),
+    ...frameInfo,
     title,
     referer: tabUrl || '',
     origin: safeOriginFromUrl(tabUrl),
@@ -479,9 +540,10 @@ function buildManifestMediaItem({
   pageTitle,
   activeTitle = '',
   referer,
-  source = 'page-hook'
+  source = 'page-hook',
+  siteName = ''
 }) {
-  const title = chooseBetterTitle(activeTitle, pageTitle, referer);
+  const title = chooseBetterTitle(activeTitle, pageTitle, referer, siteName);
   const classified = classifyMediaRequest({ url, contentType: mimeType || '' });
   const resolvedKind =
     kind === 'dash' || classified?.kind === 'dash'
@@ -511,8 +573,8 @@ function buildManifestMediaItem({
   };
 }
 
-function buildMseMediaItem(stream, pageTitle, frameId = 0, tabUrl = '', activeTitle = '') {
-  const title = chooseBetterTitle(activeTitle, pageTitle, tabUrl);
+function buildMseMediaItem(stream, pageTitle, frameId = 0, tabUrl = '', activeTitle = '', siteName = '') {
+  const title = chooseBetterTitle(activeTitle, pageTitle, tabUrl, siteName);
   const dedupeKey = `mse:${frameId}:${stream.streamId}`;
   return {
     id: `mse_${stream.streamId}_${frameId}`,
@@ -584,6 +646,12 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
     const allMeta = data[STORAGE_KEYS.TAB_META];
     const key = String(tabId);
     let list = Array.isArray(allMedia[key]) ? [...allMedia[key]] : [];
+    const prevMeta = allMeta[key] || {};
+    const patchFrameId = typeof metaPatch?.frameId === 'number' ? metaPatch.frameId : 0;
+    const incomingSiteName = typeof metaPatch?.siteName === 'string' ? metaPatch.siteName.trim() : '';
+    const resolvedSiteName = patchFrameId === 0
+      ? (incomingSiteName || prevMeta.siteName || '')
+      : (prevMeta.siteName || incomingSiteName || '');
 
     for (const rawItem of newItems) {
       let item = rawItem;
@@ -600,6 +668,7 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
         const prev = list[existingIdx];
         // Never allow an unclassified DOM <video> URL to overwrite a known HLS/DASH/network item's type.
         const preserveType = Boolean(item.unclassifiedDom && !prev.unclassifiedDom);
+        const mergedFrame = mergeFrameThumbnail(item, prev);
         list[existingIdx] = {
           ...prev,
           ...item,
@@ -610,7 +679,7 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
           mimeType: preserveType ? prev.mimeType : (item.mimeType || prev.mimeType),
           source: preserveType ? prev.source : (item.source || prev.source),
           unclassifiedDom: preserveType ? false : Boolean(item.unclassifiedDom),
-          title: chooseBetterTitle(item.title, prev.title, item.referer || prev.referer || ''),
+          title: chooseBetterTitle(item.title, prev.title, item.referer || prev.referer || '', resolvedSiteName),
           referer: item.referer || prev.referer || '',
           origin: item.origin || prev.origin || '',
           sizeBytes: item.sizeBytes ?? prev.sizeBytes,
@@ -627,27 +696,29 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
           audioUrl: item.audioUrl !== undefined ? item.audioUrl : prev.audioUrl,
           subtitleTracks: item.subtitleTracks ?? prev.subtitleTracks,
           poster: sanitizeThumbnailUrl(item.poster) || prev.poster || null,
-          frameThumbnail: sanitizeThumbnailUrl(item.frameThumbnail) || prev.frameThumbnail || null,
+          ...mergedFrame,
           detectedAt: Math.max(prev.detectedAt || 0, item.detectedAt || 0)
         };
       } else {
+        const mergedFrame = mergeFrameThumbnail(item, null);
         list.unshift({
           ...item,
-          title: cleanVideoTitle(item.title, { pageUrl: item.referer || '' }),
+          title: cleanVideoTitle(item.title, {
+            pageUrl: item.referer || '',
+            ...(resolvedSiteName ? { siteName: resolvedSiteName } : {})
+          }),
           estimatedSizeBytes: item.estimatedSizeBytes ?? null,
           isLive: item.isLive ?? false,
           drmProtected: Boolean(item.drmProtected),
           poster: sanitizeThumbnailUrl(item.poster) || null,
-          frameThumbnail: sanitizeThumbnailUrl(item.frameThumbnail) || null
+          ...mergedFrame
         });
       }
     }
 
-    const prevMeta = allMeta[key] || {};
     const pageUrlForTitles = metaPatch?.lastMainUrl || prevMeta.lastMainUrl || '';
-    const activeCleanTitle = cleanVideoTitle(metaPatch?.activeMeta?.title || '', {
-      pageUrl: pageUrlForTitles
-    });
+    const titleOpts = resolvedSiteName ? { pageUrl: pageUrlForTitles, siteName: resolvedSiteName } : { pageUrl: pageUrlForTitles };
+    const activeCleanTitle = cleanVideoTitle(metaPatch?.activeMeta?.title || '', titleOpts);
     if (activeCleanTitle && !isGenericTitle(activeCleanTitle)) {
       list = list.map((existing) => {
         if (!existing.title || isGenericTitle(existing.title)) {
@@ -682,13 +753,36 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
     allMedia[key] = list;
 
     if (metaPatch) {
-      const nextMeta = { ...prevMeta, ...metaPatch };
+      const { frameId: _ignoredFrameId, ...cleanPatch } = metaPatch;
+      const nextMeta = { ...prevMeta, ...cleanPatch };
+      if (resolvedSiteName) {
+        nextMeta.siteName = resolvedSiteName;
+      }
       if ('pageTitle' in metaPatch) {
-        nextMeta.pageTitle = chooseBetterTitle(
-          metaPatch.pageTitle,
-          prevMeta.pageTitle,
-          pageUrlForTitles
-        );
+        const prevTitle = prevMeta.pageTitle || '';
+        const prevUsable = Boolean(prevTitle) && !isGenericTitle(prevTitle);
+        if (patchFrameId === 0 || !prevUsable) {
+          nextMeta.pageTitle = chooseBetterTitle(
+            metaPatch.pageTitle,
+            prevMeta.pageTitle,
+            pageUrlForTitles,
+            resolvedSiteName
+          );
+        } else {
+          nextMeta.pageTitle = prevTitle;
+        }
+        if (patchFrameId === 0) {
+          const cleanMain = cleanVideoTitle(metaPatch.pageTitle, titleOpts);
+          if (cleanMain && !isGenericTitle(cleanMain)) {
+            nextMeta.mainFrameTitle = cleanMain;
+          }
+        }
+      }
+      if ('mainFrameTitle' in metaPatch && patchFrameId === 0) {
+        const cleanMain = cleanVideoTitle(metaPatch.mainFrameTitle, titleOpts);
+        if (cleanMain && !isGenericTitle(cleanMain)) {
+          nextMeta.mainFrameTitle = cleanMain;
+        }
       }
       if (Object.keys(mergedHlsRelations).length > 0) {
         nextMeta.hlsRelations = mergedHlsRelations;
@@ -697,18 +791,16 @@ async function upsertTabMedia(tabId, newItems, metaPatch = null) {
       if (prevMeta.activeMeta || metaPatch.activeMeta) {
         const prevActive = prevMeta.activeMeta || {};
         const nextActive = metaPatch.activeMeta || {};
+        const mergedActiveFrame = mergeFrameThumbnail(nextActive, prevActive);
         nextMeta.activeMeta = {
           ...prevActive,
           ...nextActive,
-          title: chooseBetterTitle(nextActive.title, prevActive.title, pageUrlForTitles),
+          title: chooseBetterTitle(nextActive.title, prevActive.title, pageUrlForTitles, resolvedSiteName),
           poster:
             sanitizeThumbnailUrl(nextActive.poster) ||
             sanitizeThumbnailUrl(prevActive.poster) ||
             null,
-          frameThumbnail:
-            sanitizeThumbnailUrl(nextActive.frameThumbnail) ||
-            sanitizeThumbnailUrl(prevActive.frameThumbnail) ||
-            null
+          ...mergedActiveFrame
         };
       }
 
@@ -889,6 +981,7 @@ async function checkCompanionStatus(forceRefresh = false) {
             supportsAudioExport: msg.supportsAudioExport === true,
             supportsTrim: msg.supportsTrim === true,
             supportsOpenEndTrim: msg.supportsOpenEndTrim === true,
+            supportsSmartCut: msg.supportsSmartCut === true,
             version: msg.version || '',
             ffmpegPath: msg.ffmpegPath || '',
             ffprobePath: msg.ffprobePath || '',
@@ -973,6 +1066,7 @@ async function startCompanionJob({
   subfolder,
   outputFormat = 'mp4',
   exportOptions = null,
+  encodeQuality,
   subtitle = null,
   videoContainer = 'ts',
   hasAudio = false,
@@ -1116,6 +1210,7 @@ async function startCompanionJob({
         subfolder: subfolder || '',
         outputFormat,
         ...(exportOptions ? {exportOptions} : {}),
+        ...(encodeQuality === 'high' ? { encodeQuality: 'high' } : {}),
         subtitle,
         videoContainer,
         hasAudio: Boolean(hasAudio),
@@ -1745,6 +1840,9 @@ async function enqueue(message) {
           };
         }
       }
+      if (exportOptions && prefs.encodeQuality === 'high' && !exportOptions.encodeQuality) {
+        exportOptions = { ...exportOptions, encodeQuality: 'high' };
+      }
       const request = { ...item, tabId, requestedAt:now, exportOptions, sourceHeight:source?.height,
         site,
         url:kind === 'mse' ? source?.url || '' : item.url,
@@ -1799,7 +1897,17 @@ async function launchJob(job) {
   let droppedAutoSkipForLive = false;
   if (exportOptions?.trim?.autoSkipIntro && parsed.isLive) {
     droppedAutoSkipForLive = true;
-    exportOptions = exportOptions.audioFormat ? { audioFormat: exportOptions.audioFormat, trim: null } : null;
+    exportOptions = exportOptions.audioFormat
+      ? {
+          audioFormat: exportOptions.audioFormat,
+          trim: null,
+          ...(exportOptions.encodeQuality === 'high' ? { encodeQuality: 'high' } : {})
+        }
+      : null;
+    request.exportOptions = exportOptions;
+  }
+  if (exportOptions && options.encodeQuality === 'high' && !exportOptions.encodeQuality) {
+    exportOptions = { ...exportOptions, encodeQuality: 'high' };
     request.exportOptions = exportOptions;
   }
   const plan = planTracks(kind, parsed, exportOptions ? {...request,subtitleMode:'off'} : request, options);
@@ -1808,6 +1916,14 @@ async function launchJob(job) {
   const companion = kind === 'direct' && !exportOptions ? null : await checkCompanionStatus();
   if (exportOptions?.audioFormat && !companion?.supportsAudioExport) {
     throw new Error('Audio extraction needs the updated FFmpeg Companion.');
+  }
+  if (exportOptions?.trim?.mode === 'smart') {
+    if (!companion?.connected) {
+      throw new Error('Smart cut requires the FFmpeg Companion.');
+    }
+    if (!companion?.supportsSmartCut) {
+      throw new Error('Smart cut needs the updated FFmpeg Companion.');
+    }
   }
   if (exportOptions?.trim && exportOptions.trim.end === null) {
     if (!companion?.connected) {
@@ -2247,6 +2363,7 @@ async function startMseDownload({ tabId, frameId, streamId, jobId, settings, dis
       jobId,
       filename: leafFilename,
       outputFormat: settings.outputFormat,
+      ...(settings.encodeQuality === 'high' ? { encodeQuality: 'high' } : {}),
       subfolder: displayFilename.split('/').slice(0,-1).join('/'),
       videoContainer,
       hasAudio,
@@ -2334,6 +2451,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     const contentType = getHeader(details.responseHeaders, 'content-type');
     const contentLengthRaw = getHeader(details.responseHeaders, 'content-length');
     const contentRange = getHeader(details.responseHeaders, 'content-range');
+    const contentDisposition = getHeader(details.responseHeaders, 'content-disposition');
     const contentLength = contentLengthRaw ? Number(contentLengthRaw) : null;
 
     const classified = classifyMediaRequest({
@@ -2345,6 +2463,9 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     if (!classified) return;
 
+    const dispositionTitle = classified.kind === 'direct' && contentDisposition
+      ? parseContentDispositionFilename(contentDisposition)
+      : '';
     const observed = requestHeadersByUrl.get(getDedupeKey(details.url));
     const item = {
       id: `${classified.kind}_${classified.dedupeKey}`,
@@ -2355,6 +2476,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       formatLabel: classified.formatLabel,
       mimeType: classified.mimeType,
       sizeBytes: classified.sizeBytes,
+      ...(dispositionTitle ? { title: dispositionTitle } : {}),
       referer: observed?.referer || '',
       origin: observed?.origin || '',
       source: 'network',
@@ -2393,9 +2515,14 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 
   if (changeInfo.title) {
-    const cleanTitle = cleanVideoTitle(changeInfo.title, { pageUrl: activeUrl });
+    const data = await chrome.storage.session.get({ [STORAGE_KEYS.TAB_META]: {} });
+    const prevSiteName = data[STORAGE_KEYS.TAB_META]?.[String(tabId)]?.siteName || '';
+    const cleanTitle = cleanVideoTitle(changeInfo.title, {
+      pageUrl: activeUrl,
+      ...(prevSiteName ? { siteName: prevSiteName } : {})
+    });
     if (cleanTitle && !isGenericTitle(cleanTitle)) {
-      await upsertTabMedia(tabId, [], { pageTitle: cleanTitle });
+      await upsertTabMedia(tabId, [], { frameId: 0, pageTitle: cleanTitle, mainFrameTitle: cleanTitle });
     }
   }
 });
@@ -2419,22 +2546,41 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const frameId = sender.frameId ?? 0;
         const tabUrl = sender.tab?.url || payload.pageUrl || '';
         const activeTitle = payload.activeMeta?.title || '';
+        const metaStore = await chrome.storage.session.get({ [STORAGE_KEYS.TAB_META]: {} });
+        const prevMeta = metaStore[STORAGE_KEYS.TAB_META]?.[String(tabId)] || {};
+        const rawSiteName = typeof payload.siteName === 'string' ? payload.siteName.trim() : '';
+        const effectiveSiteName = frameId === 0
+          ? (rawSiteName || prevMeta.siteName || '')
+          : (prevMeta.siteName || rawSiteName || '');
+        const titleOpts = effectiveSiteName ? { pageUrl: tabUrl, siteName: effectiveSiteName } : { pageUrl: tabUrl };
+        const incomingPageTitle = cleanVideoTitle(payload.pageTitle || '', titleOpts);
+        const incomingUsable = Boolean(incomingPageTitle) && !isGenericTitle(incomingPageTitle);
+        const fallbackInheritedTitle = chooseBetterTitle(
+          prevMeta.mainFrameTitle || prevMeta.pageTitle || '',
+          sender.tab?.title || '',
+          tabUrl,
+          effectiveSiteName
+        );
+        const effectiveItemPageTitle = incomingUsable
+          ? incomingPageTitle
+          : (fallbackInheritedTitle || incomingPageTitle);
 
         const items = [
-          ...(payload.videos || []).map((v) => buildDomMediaItem(v, payload.pageTitle, tabUrl)),
+          ...(payload.videos || []).map((v) => buildDomMediaItem(v, effectiveItemPageTitle, tabUrl, effectiveSiteName)),
           ...(payload.sniffedManifests || []).map((m) =>
             buildManifestMediaItem({
               url: m.url,
               kind: m.kind,
               mimeType: m.mimeType,
-              pageTitle: payload.pageTitle || '',
+              pageTitle: effectiveItemPageTitle,
               activeTitle,
               referer: tabUrl,
-              source: 'page-hook'
+              source: 'page-hook',
+              siteName: effectiveSiteName
             })
           ),
           ...(payload.hasActiveDrm ? [] : (payload.mseStreams || [])).map((s) =>
-            buildMseMediaItem(s, payload.pageTitle || '', frameId, tabUrl, activeTitle)
+            buildMseMediaItem(s, effectiveItemPageTitle, frameId, tabUrl, activeTitle, effectiveSiteName)
           )
         ];
 
@@ -2443,9 +2589,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         const metaPatch = {
-          pageTitle: cleanVideoTitle(payload.pageTitle || '', { pageUrl: tabUrl }),
+          frameId,
+          pageTitle: effectiveItemPageTitle,
+          ...(effectiveSiteName ? { siteName: effectiveSiteName } : {}),
           pageThumbnail: sanitizeThumbnailUrl(payload.pageThumbnail),
-          activeMeta: sanitizeActiveMeta(payload.activeMeta, tabUrl),
+          activeMeta: sanitizeActiveMeta(payload.activeMeta, tabUrl, effectiveSiteName),
           lastMainUrl: sender.tab?.url || undefined
         };
 
@@ -2480,20 +2628,49 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false });
           return;
         }
+        const frameId = sender.frameId ?? 0;
         const referer = payload.referer || sender.tab?.url || '';
         recordObservedHeaders(tabId, payload.url, referer, safeOriginFromUrl(referer));
+
+        const metaStore = await chrome.storage.session.get({ [STORAGE_KEYS.TAB_META]: {} });
+        const prevMeta = metaStore[STORAGE_KEYS.TAB_META]?.[String(tabId)] || {};
+        const rawSiteName = typeof payload.siteName === 'string' ? payload.siteName.trim() : '';
+        const effectiveSiteName = frameId === 0
+          ? (rawSiteName || prevMeta.siteName || '')
+          : (prevMeta.siteName || rawSiteName || '');
+        const titleOpts = effectiveSiteName ? { pageUrl: referer, siteName: effectiveSiteName } : { pageUrl: referer };
+        const incomingPageTitle = cleanVideoTitle(payload.pageTitle || '', titleOpts);
+        const incomingUsable = Boolean(incomingPageTitle) && !isGenericTitle(incomingPageTitle);
+        const fallbackInheritedTitle = chooseBetterTitle(
+          prevMeta.mainFrameTitle || prevMeta.pageTitle || '',
+          sender.tab?.title || '',
+          referer,
+          effectiveSiteName
+        );
+        const effectivePageTitle = incomingUsable
+          ? incomingPageTitle
+          : (fallbackInheritedTitle || incomingPageTitle);
 
         const item = buildManifestMediaItem({
           url: payload.url,
           kind: payload.kind,
           mimeType: payload.mimeType,
-          pageTitle: payload.pageTitle || '',
+          pageTitle: effectivePageTitle,
           activeTitle: payload.activeTitle || '',
           referer,
-          source: 'page-hook'
+          source: 'page-hook',
+          siteName: effectiveSiteName
         });
 
-        await upsertTabMedia(tabId, [item]);
+        const metaPatch = (effectivePageTitle || effectiveSiteName)
+          ? {
+              frameId,
+              ...(effectivePageTitle ? { pageTitle: effectivePageTitle } : {}),
+              ...(effectiveSiteName ? { siteName: effectiveSiteName } : {})
+            }
+          : null;
+
+        await upsertTabMedia(tabId, [item], metaPatch);
         enrichItemSize(tabId, item).catch(() => {});
         sendResponse({ ok: true });
         return;
@@ -2531,14 +2708,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         const frameId = sender.frameId ?? 0;
+        const tabUrl = sender.tab?.url || '';
+        const metaStore = await chrome.storage.session.get({ [STORAGE_KEYS.TAB_META]: {} });
+        const prevMeta = metaStore[STORAGE_KEYS.TAB_META]?.[String(tabId)] || {};
+        const rawSiteName = typeof payload.siteName === 'string' ? payload.siteName.trim() : '';
+        const effectiveSiteName = frameId === 0
+          ? (rawSiteName || prevMeta.siteName || '')
+          : (prevMeta.siteName || rawSiteName || '');
+        const titleOpts = effectiveSiteName ? { pageUrl: tabUrl, siteName: effectiveSiteName } : { pageUrl: tabUrl };
+        const incomingPageTitle = cleanVideoTitle(payload.pageTitle || '', titleOpts);
+        const incomingUsable = Boolean(incomingPageTitle) && !isGenericTitle(incomingPageTitle);
+        const fallbackInheritedTitle = chooseBetterTitle(
+          prevMeta.mainFrameTitle || prevMeta.pageTitle || '',
+          sender.tab?.title || '',
+          tabUrl,
+          effectiveSiteName
+        );
+        const effectivePageTitle = incomingUsable
+          ? incomingPageTitle
+          : (fallbackInheritedTitle || incomingPageTitle);
+
         const item = buildMseMediaItem(
           payload.stream,
-          payload.pageTitle || '',
+          effectivePageTitle,
           frameId,
-          sender.tab?.url || '',
-          payload.activeTitle || ''
+          tabUrl,
+          payload.activeTitle || '',
+          effectiveSiteName
         );
-        await upsertTabMedia(tabId, [item]);
+        const metaPatch = (effectivePageTitle || effectiveSiteName)
+          ? {
+              frameId,
+              ...(effectivePageTitle ? { pageTitle: effectivePageTitle } : {}),
+              ...(effectiveSiteName ? { siteName: effectiveSiteName } : {})
+            }
+          : null;
+        await upsertTabMedia(tabId, [item], metaPatch);
         sendResponse({ ok: true });
         return;
       }
@@ -2617,6 +2822,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
           const tab = await chrome.tabs.get(tabId).catch(() => null);
           const tabUrl = tab?.url || '';
+          const metaStore = await chrome.storage.session.get({ [STORAGE_KEYS.TAB_META]: {} });
+          const prevMeta = metaStore[STORAGE_KEYS.TAB_META]?.[String(tabId)] || {};
+
+          // Process main frame (frameId === 0) first so subframes inherit main-frame title/siteName.
+          const orderedFrames = [...(frameResults || [])].sort((a, b) => (a?.frameId ?? 0) - (b?.frameId ?? 0));
+          const mainFrameResult = orderedFrames.find((f) => (f?.frameId ?? 0) === 0)?.result || null;
+          const mainSiteName = typeof mainFrameResult?.siteName === 'string' ? mainFrameResult.siteName.trim() : '';
+          const firstSubSiteName = orderedFrames
+            .map((f) => (typeof f?.result?.siteName === 'string' ? f.result.siteName.trim() : ''))
+            .find(Boolean) || '';
+          const resolvedSiteName = mainSiteName || prevMeta.siteName || firstSubSiteName || '';
+          const rescanTitleOpts = resolvedSiteName ? { pageUrl: tabUrl, siteName: resolvedSiteName } : { pageUrl: tabUrl };
+          const tabTitleFallback = cleanVideoTitle(tab?.title || '', rescanTitleOpts);
+          const mainFrameCleanTitle = cleanVideoTitle(mainFrameResult?.pageTitle || '', rescanTitleOpts);
 
           let mergedItems = [];
           let anyFrameHasBlob = false;
@@ -2624,20 +2843,44 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           let drmKeySystem = null;
 
           const mergedMeta = {
+            frameId: 0,
             hasBlobVideo: false,
             hasActiveDrm: false,
-            drmKeySystem: null
+            drmKeySystem: null,
+            ...(resolvedSiteName ? { siteName: resolvedSiteName } : {})
           };
 
-          for (const frame of frameResults || []) {
+          if (mainFrameCleanTitle && !isGenericTitle(mainFrameCleanTitle)) {
+            mergedMeta.pageTitle = mainFrameCleanTitle;
+            mergedMeta.mainFrameTitle = mainFrameCleanTitle;
+          } else if (tabTitleFallback && !isGenericTitle(tabTitleFallback)) {
+            mergedMeta.pageTitle = tabTitleFallback;
+            mergedMeta.mainFrameTitle = tabTitleFallback;
+          } else if (prevMeta.mainFrameTitle && !isGenericTitle(prevMeta.mainFrameTitle)) {
+            mergedMeta.pageTitle = prevMeta.mainFrameTitle;
+            mergedMeta.mainFrameTitle = prevMeta.mainFrameTitle;
+          } else if (prevMeta.pageTitle && !isGenericTitle(prevMeta.pageTitle)) {
+            mergedMeta.pageTitle = prevMeta.pageTitle;
+          }
+
+          for (const frame of orderedFrames) {
             const p = frame?.result;
             if (!p) continue;
             const frameId = frame.frameId ?? 0;
 
-            const cleanedPageTitle = cleanVideoTitle(p.pageTitle || '', { pageUrl: tabUrl });
-            if (cleanedPageTitle && (!mergedMeta.pageTitle || isGenericTitle(mergedMeta.pageTitle))) {
-              mergedMeta.pageTitle = chooseBetterTitle(cleanedPageTitle, mergedMeta.pageTitle, tabUrl);
+            const cleanedPageTitle = cleanVideoTitle(p.pageTitle || '', rescanTitleOpts);
+            const cleanedUsable = Boolean(cleanedPageTitle) && !isGenericTitle(cleanedPageTitle);
+            if (frameId === 0 && cleanedUsable) {
+              mergedMeta.pageTitle = cleanedPageTitle;
+              mergedMeta.mainFrameTitle = cleanedPageTitle;
+            } else if (cleanedUsable && (!mergedMeta.pageTitle || isGenericTitle(mergedMeta.pageTitle))) {
+              mergedMeta.pageTitle = cleanedPageTitle;
             }
+
+            const frameItemPageTitle = cleanedUsable
+              ? cleanedPageTitle
+              : (mergedMeta.mainFrameTitle || mergedMeta.pageTitle || tabTitleFallback || cleanedPageTitle || '');
+
             const cleanPageThumbnail = sanitizeThumbnailUrl(p.pageThumbnail);
             if (cleanPageThumbnail && !mergedMeta.pageThumbnail) {
               mergedMeta.pageThumbnail = cleanPageThumbnail;
@@ -2650,23 +2893,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               }
             }
             if (p.activeMeta) {
-              const cleanActive = sanitizeActiveMeta(p.activeMeta, tabUrl);
+              const cleanActive = sanitizeActiveMeta(p.activeMeta, tabUrl, resolvedSiteName);
               if (!mergedMeta.activeMeta) {
                 mergedMeta.activeMeta = cleanActive;
               } else if (cleanActive) {
+                const mergedActiveFrame = mergeFrameThumbnail(cleanActive, mergedMeta.activeMeta);
                 mergedMeta.activeMeta = {
                   ...mergedMeta.activeMeta,
-                  title: chooseBetterTitle(cleanActive.title, mergedMeta.activeMeta.title, tabUrl),
+                  title: chooseBetterTitle(cleanActive.title, mergedMeta.activeMeta.title, tabUrl, resolvedSiteName),
                   poster: mergedMeta.activeMeta.poster || cleanActive.poster || null,
-                  frameThumbnail:
-                    mergedMeta.activeMeta.frameThumbnail || cleanActive.frameThumbnail || null
+                  ...mergedActiveFrame
                 };
               }
             }
 
             const frameActiveTitle = p.activeMeta?.title || '';
             for (const v of p.videos || []) {
-              mergedItems.push(buildDomMediaItem(v, p.pageTitle, tabUrl));
+              mergedItems.push(buildDomMediaItem(v, frameItemPageTitle, tabUrl, resolvedSiteName));
             }
             for (const m of p.sniffedManifests || []) {
               mergedItems.push(
@@ -2674,10 +2917,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   url: m.url,
                   kind: m.kind,
                   mimeType: m.mimeType,
-                  pageTitle: p.pageTitle || '',
+                  pageTitle: frameItemPageTitle,
                   activeTitle: frameActiveTitle,
                   referer: tabUrl,
-                  source: 'page-hook'
+                  source: 'page-hook',
+                  siteName: resolvedSiteName
                 })
               );
             }
@@ -2686,7 +2930,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             } else {
               for (const s of p.mseStreams || []) {
                 mergedItems.push(
-                  buildMseMediaItem(s, p.pageTitle || '', frameId, tabUrl, frameActiveTitle)
+                  buildMseMediaItem(s, frameItemPageTitle, frameId, tabUrl, frameActiveTitle, resolvedSiteName)
                 );
               }
             }
@@ -2801,7 +3045,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'COMPANION_START_JOB': {
         const job = (await readJobs())[message.jobId];
         if (!job || settled.has(job.status)) throw new Error('Download no longer active.');
-        await startCompanionJob({...message, exportOptions:job.request?.exportOptions || null});
+        const encodeQuality = job.options?.encodeQuality === 'high' ? 'high' : undefined;
+        await startCompanionJob({
+          ...message,
+          exportOptions: job.request?.exportOptions || null,
+          ...(encodeQuality ? { encodeQuality } : {})
+        });
         sendResponse({ ok: true });
         return;
       }

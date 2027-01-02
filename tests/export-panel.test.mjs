@@ -144,10 +144,13 @@ function setupPanel(overrides = {}) {
       connected: true,
       supportsAudioExport: true,
       supportsTrim: true,
-      supportsOpenEndTrim: true
+      supportsOpenEndTrim: true,
+      supportsSmartCut: true
     },
     startDownload,
-    setStatus: (msg) => statuses.push(msg)
+    setStatus: (msg) => statuses.push(msg),
+    defaultFilenameOverride: overrides.defaultFilenameOverride ?? '',
+    getDefaultFilenameOverride: overrides.getDefaultFilenameOverride ?? null
   });
 
   const filenameInput = findByAriaLabel(panel, 'custom filename');
@@ -777,4 +780,90 @@ test('submit handles queued result, error result, thrown error, and double-click
   await Promise.all(throwCtx.submitBtn.click());
   await flush();
   assert.equal(throwCtx.statuses.at(-1), 'Bridge offline');
+});
+
+test('smart cut option gates on supportsSmartCut and reflects Smart in global Intro skip label', async () => {
+  const supported = setupPanel({
+    settings: {
+      outputFormat: 'mp4',
+      skipIntroSec: 20,
+      skipIntroMode: 'smart',
+      skipIntroDomains: []
+    },
+    companion: {
+      connected: true,
+      supportsAudioExport: true,
+      supportsTrim: true,
+      supportsOpenEndTrim: true,
+      supportsSmartCut: true
+    }
+  });
+
+  assert.deepEqual(
+    supported.modeSelect.children.map((o) => o.value),
+    ['fast', 'smart', 'precise']
+  );
+  assert.equal(supported.modeSelect.children[1].textContent, 'Smart (exact, fast)');
+  assert.equal(supported.modeSelect.children[1].disabled, false);
+  assert.equal(supported.introSkipSelect.children[0].textContent, 'Global default (skip 20s, Smart)');
+  assert.equal(supported.submitBtn.disabled, false);
+
+  supported.startInput.setValue('10');
+  supported.endInput.setValue('30');
+  supported.modeSelect.setValue('smart', 'change');
+  assert.equal(supported.submitBtn.disabled, false);
+  await Promise.all(supported.submitBtn.click());
+  await flush();
+  assert.deepEqual(supported.calls[0].exportOptions, {
+    audioFormat: null,
+    trim: { start: 10, end: 30, mode: 'smart' }
+  });
+
+  // Companion lacking supportsSmartCut disables smart option & blocks global smart intro skip
+  const unsupported = setupPanel({
+    settings: {
+      outputFormat: 'mp4',
+      skipIntroSec: 20,
+      skipIntroMode: 'smart',
+      skipIntroDomains: []
+    },
+    companion: {
+      connected: true,
+      supportsAudioExport: true,
+      supportsTrim: true,
+      supportsOpenEndTrim: true,
+      supportsSmartCut: false
+    }
+  });
+  assert.equal(unsupported.modeSelect.children[1].disabled, true);
+  assert.equal(unsupported.submitBtn.disabled, true);
+  assert.match(unsupported.notes.map((n) => n.textContent).join(' '), /Smart cut needs the updated FFmpeg Companion/i);
+
+  // Switching intro skip to Off re-enables submit
+  unsupported.introSkipSelect.setValue('off', 'change');
+  assert.equal(unsupported.submitBtn.disabled, false);
+
+  // Forcing manual smart mode while unsupported returns clear validation error
+  unsupported.startInput.setValue('10');
+  unsupported.endInput.setValue('20');
+  unsupported.modeSelect.setValue('smart', 'change');
+  assert.equal(unsupported.submitBtn.disabled, true);
+  assert.match(unsupported.previewNote.textContent, /Smart cut needs the updated FFmpeg Companion/i);
+});
+
+test('typed filename in More overrides inline card rename defaultFilenameOverride', async () => {
+  const ctx = setupPanel({
+    defaultFilenameOverride: 'Inline Renamed Title'
+  });
+
+  assert.equal(ctx.previewNote.textContent, 'Save as: Inline Renamed Title.mp4');
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+  assert.equal(ctx.calls[0].filenameOverride, 'Inline Renamed Title');
+
+  ctx.filenameInput.setValue('More Custom Name');
+  assert.equal(ctx.previewNote.textContent, 'Save as: More Custom Name.mp4');
+  await Promise.all(ctx.submitBtn.click());
+  await flush();
+  assert.equal(ctx.calls[1].filenameOverride, 'More Custom Name');
 });

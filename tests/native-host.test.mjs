@@ -104,6 +104,7 @@ test('4-byte LE native framing round-trips ping/pong over live stdio host proces
     assert.equal(pong.ok, true);
     assert.equal(pong.type, 'pong');
     assert.equal(typeof pong.version, 'string');
+    assert.equal(typeof pong.supportsSmartCut, 'boolean');
     assert.equal(path.resolve(pong.downloadsDir), path.resolve(tmpDownloads));
   } finally {
     await host.close();
@@ -322,6 +323,46 @@ test('buildFfmpegArgs applies aac_adtstoasc ONLY for AAC in TS and transcodes no
   });
   assert.ok(emptyAudioSeparate.args.includes('-an'));
   assert.ok(emptyAudioSeparate.warnings.some((w) => /no recognizable audio stream/i.test(w)));
+
+  // 8. HDR/10-bit transcode preserves 10-bit HEVC in MKV and warns cleanly when converting to 8-bit H.264 for MP4
+  const hdrVideoStream = {
+    codec_type: 'video',
+    codec_name: 'vp9',
+    pix_fmt: 'yuv420p10le',
+    color_transfer: 'smpte2084',
+    color_primaries: 'bt2020',
+    color_space: 'bt2020nc'
+  };
+  const hdrMkv = buildFfmpegArgs({
+    videoInput: { path: 'hdr.webm', container: 'webm', probe: { streams: [hdrVideoStream] } },
+    outputFormat: 'mkv',
+    outputPath: 'out.mkv.part',
+    forceVideoTranscode: true,
+    encodeQuality: 'high'
+  });
+  assert.equal(hdrMkv.args[hdrMkv.args.indexOf('-c:v') + 1], 'libx265');
+  assert.equal(hdrMkv.args[hdrMkv.args.indexOf('-preset') + 1], 'medium');
+  assert.equal(hdrMkv.args[hdrMkv.args.indexOf('-crf') + 1], '18');
+  assert.equal(hdrMkv.args[hdrMkv.args.indexOf('-pix_fmt') + 1], 'yuv420p10le');
+  assert.equal(hdrMkv.args[hdrMkv.args.indexOf('-color_trc') + 1], 'smpte2084');
+  assert.equal(hdrMkv.args[hdrMkv.args.indexOf('-color_primaries') + 1], 'bt2020');
+
+  const hdrMp4 = buildFfmpegArgs({
+    videoInput: {
+      path: 'hdr.webm',
+      container: 'webm',
+      probe: { streams: [hdrVideoStream, { codec_type: 'audio', codec_name: 'opus' }] }
+    },
+    outputFormat: 'mp4',
+    outputPath: 'out.mp4.part',
+    encodeQuality: 'high'
+  });
+  assert.equal(hdrMp4.args[hdrMp4.args.indexOf('-c:v') + 1], 'libx264');
+  assert.equal(hdrMp4.args[hdrMp4.args.indexOf('-preset') + 1], 'medium');
+  assert.equal(hdrMp4.args[hdrMp4.args.indexOf('-crf') + 1], '16');
+  assert.equal(hdrMp4.args[hdrMp4.args.indexOf('-pix_fmt') + 1], 'yuv420p');
+  assert.equal(hdrMp4.args[hdrMp4.args.indexOf('-b:a') + 1], '256k');
+  assert.ok(hdrMp4.warnings.some((w) => /Converted 10-bit\/HDR source to 8-bit H\.264 for MP4 compatibility/i.test(w)));
 });
 
 test('cancel_job cleans up job temp directory and returns job_cancelled', async () => {

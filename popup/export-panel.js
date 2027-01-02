@@ -112,7 +112,7 @@ function doesGlobalSkipIntroApply(item, settings) {
   return domains.some((domain) => hostMatchesSkipDomain(host, domain));
 }
 
-function buildTrimState(startRaw, endRaw, modeRaw, { canTrim, canOpenEndTrim, connected }) {
+function buildTrimState(startRaw, endRaw, modeRaw, { canTrim, canOpenEndTrim, canSmartCut, connected }) {
   if (!canTrim) {
     return { ok: true, trim: null };
   }
@@ -127,7 +127,15 @@ function buildTrimState(startRaw, endRaw, modeRaw, { canTrim, canOpenEndTrim, co
   if (!startParsed.ok) {
     return { ok: false, error: `Clip start: ${startParsed.error}` };
   }
-  const mode = modeRaw === 'precise' ? 'precise' : 'fast';
+  const mode = modeRaw === 'precise' ? 'precise' : (modeRaw === 'smart' ? 'smart' : 'fast');
+  if (mode === 'smart' && !canSmartCut) {
+    return {
+      ok: false,
+      error: connected
+        ? 'Smart cut needs the updated FFmpeg Companion.'
+        : 'Smart cut requires the FFmpeg Companion.'
+    };
+  }
   if (endParsed.empty) {
     if (startParsed.seconds <= 0) {
       return { ok: false, error: 'Clip start must be greater than 0 when clip end is blank.' };
@@ -231,7 +239,13 @@ function createSelectOption(doc, value, text) {
   return opt;
 }
 
-function getCapabilityNote({ connected, canAudioExport, canTrim, canOpenEndTrim, skipIntroApplies }) {
+function formatSkipModeLabel(mode) {
+  if (mode === 'precise') return 'precise';
+  if (mode === 'smart') return 'Smart';
+  return 'fast';
+}
+
+function getCapabilityNote({ connected, canAudioExport, canTrim, canOpenEndTrim, canSmartCut, skipIntroApplies, globalSkipMode }) {
   if (!connected) {
     if (skipIntroApplies) {
       return 'FFmpeg Companion disconnected — skip intro requires the Companion; custom filename still works, or set Intro skip to Off for this download.';
@@ -256,6 +270,9 @@ function getCapabilityNote({ connected, canAudioExport, canTrim, canOpenEndTrim,
       ? 'Update FFmpeg Companion to enable open-ended clipping and global skip intro, or set Intro skip to Off for this download.'
       : 'Update FFmpeg Companion to enable open-ended clipping (blank clip end).';
   }
+  if (!canSmartCut && skipIntroApplies && globalSkipMode === 'smart') {
+    return 'Smart cut needs the updated FFmpeg Companion. Update it or set Intro skip to Off for this download.';
+  }
   return '';
 }
 
@@ -273,7 +290,9 @@ export function createExportPanel({
   settings,
   companion,
   startDownload,
-  setStatus
+  setStatus,
+  defaultFilenameOverride = '',
+  getDefaultFilenameOverride = null
 }) {
   const doc = globalThis.document;
   const safeSettings = settings || {};
@@ -285,9 +304,13 @@ export function createExportPanel({
   const canAudioExport = Boolean(connected && safeCompanion.supportsAudioExport);
   const canTrim = Boolean(connected && safeCompanion.supportsTrim);
   const canOpenEndTrim = Boolean(connected && safeCompanion.supportsOpenEndTrim);
+  const canSmartCut = Boolean(connected && safeCompanion.supportsSmartCut);
   const globalSkipIntroApplies = doesGlobalSkipIntroApply(item, safeSettings);
   const globalSkipSec = Number(safeSettings.skipIntroSec);
-  const globalSkipMode = safeSettings.skipIntroMode === 'precise' ? 'precise' : 'fast';
+  const globalSkipMode = safeSettings.skipIntroMode === 'precise'
+    ? 'precise'
+    : (safeSettings.skipIntroMode === 'smart' ? 'smart' : 'fast');
+  const globalSkipModeLabel = formatSkipModeLabel(globalSkipMode);
   const panelPrefix = `export-panel-${++nextPanelId}`;
   const displayTitle = String(title || item?.title || 'Video');
   const site = getSiteHostname(item);
@@ -361,6 +384,14 @@ export function createExportPanel({
   modeSelect.className = 'field-control variant-select';
   modeSelect.setAttribute('aria-label', `${displayTitle} clip cut mode`);
   modeSelect.appendChild(createSelectOption(doc, 'fast', 'Fast (keyframe)'));
+  const smartCutOpt = createSelectOption(doc, 'smart', 'Smart (exact, fast)');
+  smartCutOpt.disabled = !canSmartCut;
+  if (!canSmartCut) {
+    smartCutOpt.title = connected
+      ? 'Update FFmpeg Companion to enable Smart cut'
+      : 'Connect FFmpeg Companion to enable Smart cut';
+  }
+  modeSelect.appendChild(smartCutOpt);
   modeSelect.appendChild(createSelectOption(doc, 'precise', 'Precise (re-encode)'));
   modeSelect.value = 'fast';
   modeSelect.disabled = !canTrim;
@@ -374,7 +405,7 @@ export function createExportPanel({
     introSkipSelect.setAttribute('data-field', 'intro-skip');
     introSkipSelect.setAttribute('aria-label', `${displayTitle} intro skip override`);
     introSkipSelect.appendChild(
-      createSelectOption(doc, 'global', `Global default (skip ${globalSkipSec}s, ${globalSkipMode})`)
+      createSelectOption(doc, 'global', `Global default (skip ${globalSkipSec}s, ${globalSkipModeLabel})`)
     );
     introSkipSelect.appendChild(createSelectOption(doc, 'off', 'Off for this download'));
     introSkipSelect.value = 'global';
@@ -391,7 +422,9 @@ export function createExportPanel({
     canAudioExport,
     canTrim,
     canOpenEndTrim,
-    skipIntroApplies: globalSkipIntroApplies
+    canSmartCut,
+    skipIntroApplies: globalSkipIntroApplies,
+    globalSkipMode
   });
   if (capabilityText) {
     const capNote = doc.createElement('p');
@@ -414,7 +447,11 @@ export function createExportPanel({
   let isSubmitting = false;
 
   const evaluateState = () => {
-    const filenameOverride = String(filenameInput.value ?? '').trim();
+    const typedFilename = String(filenameInput.value ?? '').trim();
+    const fallbackFilename = typeof getDefaultFilenameOverride === 'function'
+      ? String(getDefaultFilenameOverride() ?? '').trim()
+      : String(defaultFilenameOverride ?? '').trim();
+    const filenameOverride = typedFilename || fallbackFilename;
     const audioFormat = canAudioExport && (formatSelect.value === 'mp3' || formatSelect.value === 'm4a')
       ? formatSelect.value
       : null;
@@ -426,6 +463,7 @@ export function createExportPanel({
     const trimState = buildTrimState(startInput.value, endInput.value, modeSelect.value, {
       canTrim,
       canOpenEndTrim,
+      canSmartCut,
       connected
     });
 
@@ -451,7 +489,8 @@ export function createExportPanel({
     const previewExportOptions = audioFormat || effectiveTrim
       ? { audioFormat, trim: effectiveTrim }
       : null;
-    const submitBlockedByCap = autoSkipActive && !canOpenEndTrim;
+    const smartCutBlocked = autoSkipActive && globalSkipMode === 'smart' && !canSmartCut;
+    const submitBlockedByCap = (autoSkipActive && !canOpenEndTrim) || smartCutBlocked;
 
     if (!langState.ok) {
       return {
@@ -554,14 +593,18 @@ export function createExportPanel({
 
     if (state.autoSkipActive && !canOpenEndTrim) {
       honestyNote.textContent = connected
-        ? `Global intro skip (${globalSkipSec}s, ${globalSkipMode}) requires updated FFmpeg Companion support. Update it or set Intro skip to Off for this download.`
-        : `Global intro skip (${globalSkipSec}s, ${globalSkipMode}) requires the FFmpeg Companion. Connect it or set Intro skip to Off for this download.`;
+        ? `Global intro skip (${globalSkipSec}s, ${globalSkipModeLabel}) requires updated FFmpeg Companion support. Update it or set Intro skip to Off for this download.`
+        : `Global intro skip (${globalSkipSec}s, ${globalSkipModeLabel}) requires the FFmpeg Companion. Connect it or set Intro skip to Off for this download.`;
+    } else if (state.autoSkipActive && globalSkipMode === 'smart' && !canSmartCut) {
+      honestyNote.textContent = connected
+        ? `Global intro skip (${globalSkipSec}s, Smart) needs the updated FFmpeg Companion. Update it or set Intro skip to Off for this download.`
+        : `Global intro skip (${globalSkipSec}s, Smart) requires the FFmpeg Companion. Connect it or set Intro skip to Off for this download.`;
     } else if (state.hasManualClipInput && globalSkipIntroApplies) {
       honestyNote.textContent =
         `Manual clip overrides global intro skip (${globalSkipSec}s). Full source may be fetched before processing. Fast cuts may align to keyframes. Subtitles are not included on clips or audio.`;
     } else if (state.autoSkipActive) {
       honestyNote.textContent =
-        `Global intro skip (${globalSkipSec}s, ${globalSkipMode}) applies. Full source may be fetched before processing. Fast cuts may align to keyframes. Subtitles are not included.`;
+        `Global intro skip (${globalSkipSec}s, ${globalSkipModeLabel}) applies. Full source may be fetched before processing. Fast cuts may align to keyframes. Subtitles are not included.`;
     } else if (processingActive) {
       honestyNote.textContent =
         'Full source may be fetched before processing. Fast cuts may align to keyframes. Subtitles are not included on clips or audio.';

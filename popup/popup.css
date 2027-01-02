@@ -356,13 +356,46 @@ select {
   text-transform: uppercase;
 }
 
+.media-title-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
 .media-title {
   margin: 0;
+  flex: 1;
+  min-inline-size: 0;
   font-size: 13px;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.media-rename-btn {
+  flex-shrink: 0;
+  min-block-size: 22px;
+  min-inline-size: 22px;
+  padding: 2px;
+  border-radius: 5px;
+  color: var(--text-muted);
+}
+
+.media-rename-btn:hover:not(:disabled) {
+  background-color: var(--surface-subtle);
+  color: var(--text);
+}
+
+.media-title-input {
+  flex: 1;
+  min-inline-size: 0;
+  min-block-size: 24px;
+  padding-block: 1px;
+  padding-inline: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
 }
 
 .media-meta {

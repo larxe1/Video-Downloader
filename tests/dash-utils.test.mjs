@@ -178,3 +178,66 @@ test('parseMpd distinguishes real ContentProtection DRM from unencrypted signali
   assert.equal(ckParsed.drmProtected, true);
   assert.deepEqual(ckParsed.drmSchemes, ['ClearKey']);
 });
+
+test('parseMpd extracts frameRate fractions, HDR signaling, codecFamily, detailLabel, and audio channels', () => {
+  const mpd = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4" frameRate="30">
+      <SupplementalProperty schemeIdUri="urn:mpeg:mpegB:cicp:TransferCharacteristics" value="16" />
+      <Representation id="v1080hdr" width="1920" height="1080" frameRate="60000/1001" bandwidth="6400000" codecs="hev1.2.4.L150.B0">
+        <BaseURL>hdr.mp4</BaseURL>
+      </Representation>
+      <Representation id="v720sdr" width="1280" height="720" bandwidth="2500000" codecs="av01.0.05M.08">
+        <BaseURL>av1.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <EssentialProperty schemeIdUri="urn:mpeg:mpegB:cicp:ColourPrimaries" value="9" />
+      <Representation id="v2160" width="3840" height="2160" frameRate="24" bandwidth="12000000" codecs="vp09.02.10.10">
+        <BaseURL>4k.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">
+      <Representation id="a_51" bandwidth="384000" codecs="ec-3">
+        <AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="6" />
+        <BaseURL>audio_51.mp4</BaseURL>
+      </Representation>
+      <Representation id="a_dolby" bandwidth="448000" codecs="ec-3">
+        <AudioChannelConfiguration schemeIdUri="tag:dolby.com,2014:dash:audio_channel_configuration:2011" value="F801" />
+        <BaseURL>audio_dolby.mp4</BaseURL>
+      </Representation>
+      <Representation id="a_plain" bandwidth="128000" codecs="mp4a.40.2">
+        <BaseURL>audio_plain.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+  const parsed = parseMpd(mpd, 'https://cdn.example.com/dash/rich.mpd');
+  const v2160 = parsed.videoTracks.find((t) => t.id === 'v2160');
+  const v1080 = parsed.videoTracks.find((t) => t.id === 'v1080hdr');
+  const v720 = parsed.videoTracks.find((t) => t.id === 'v720sdr');
+
+  assert.equal(v1080.qualityLabel, '1080p');
+  assert.equal(v1080.frameRate, 59.94);
+  assert.equal(v1080.hdr, true);
+  assert.equal(v1080.codecFamily, 'HEVC');
+  assert.equal(v1080.detailLabel, '1080p60 HDR · HEVC · 6.4 Mbps');
+
+  assert.equal(v2160.frameRate, 24);
+  assert.equal(v2160.hdr, true);
+  assert.equal(v2160.codecFamily, 'VP9');
+  assert.equal(v2160.detailLabel, '2160p HDR · VP9 · 12.0 Mbps');
+
+  assert.equal(v720.frameRate, 30);
+  assert.equal(v720.hdr, true); // inherited SupplementalProperty on AdaptationSet
+  assert.equal(v720.codecFamily, 'AV1');
+
+  const aDolby = parsed.audioTracks.find((t) => t.id === 'a_dolby');
+  const a51 = parsed.audioTracks.find((t) => t.id === 'a_51');
+  const aPlain = parsed.audioTracks.find((t) => t.id === 'a_plain');
+  assert.equal(aDolby.channels, 6);
+  assert.equal(a51.channels, 6);
+  assert.equal(aPlain.channels, null);
+});

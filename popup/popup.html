@@ -104,8 +104,25 @@
             <select id="opt-max-height" class="field-control">
               <option value="0" selected>Best</option>
               <option value="2160">2160p (4K)</option>
+              <option value="1440">1440p (2K)</option>
               <option value="1080">1080p</option>
               <option value="720">720p</option>
+              <option value="480">480p</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="opt-codec-preference">Codec preference</label>
+            <select id="opt-codec-preference" class="field-control">
+              <option value="auto" selected>Auto (best quality)</option>
+              <option value="compat">Compatibility (H.264)</option>
+              <option value="modern">Modern (AV1 / HEVC / VP9)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="opt-encode-quality">Re-encode quality</label>
+            <select id="opt-encode-quality" class="field-control">
+              <option value="balanced" selected>Balanced (faster)</option>
+              <option value="high">High quality (slower)</option>
             </select>
           </div>
           <div class="field-group">
@@ -146,6 +163,7 @@
               <label class="field-label" for="opt-skip-intro-mode">Intro cut mode</label>
               <select id="opt-skip-intro-mode" class="field-control">
                 <option value="fast" selected>Fast (keyframe)</option>
+                <option value="smart">Smart (exact, fast)</option>
                 <option value="precise">Precise (re-encode)</option>
               </select>
             </div>

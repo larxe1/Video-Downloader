@@ -17,6 +17,13 @@ export function validateExport(input) {
   if (typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid export options.');
   const audioFormat = input.audioFormat ?? null;
   if (![null, 'm4a', 'mp3'].includes(audioFormat)) throw new Error('Select MP3 or M4A for audio.');
+  let encodeQuality = null;
+  if (input.encodeQuality !== undefined && input.encodeQuality !== null && input.encodeQuality !== '') {
+    if (!['balanced', 'high'].includes(input.encodeQuality)) {
+      throw new Error('Invalid export options.');
+    }
+    encodeQuality = input.encodeQuality;
+  }
   let trim = null;
   if (input.trim != null) {
     if (typeof input.trim !== 'object' || Array.isArray(input.trim)) {
@@ -24,7 +31,7 @@ export function validateExport(input) {
     }
     const { start, end: rawEnd, mode, autoSkipIntro } = input.trim;
     const end = rawEnd == null ? null : rawEnd;
-    if (!['fast', 'precise'].includes(mode) ||
+    if (!['fast', 'smart', 'precise'].includes(mode) ||
         (end === null
           ? (!Number.isFinite(start) || start <= 0 || start > 604800)
           : (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > 604800))) {
@@ -33,7 +40,8 @@ export function validateExport(input) {
     trim = { start, end, mode };
     if (autoSkipIntro) trim.autoSkipIntro = true;
   }
-  return audioFormat || trim ? { audioFormat, trim } : null;
+  if (!audioFormat && !trim) return null;
+  return { audioFormat, trim, ...(encodeQuality === 'high' ? { encodeQuality: 'high' } : {}) };
 }
 
 function day(date) {

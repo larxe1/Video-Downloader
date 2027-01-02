@@ -80,3 +80,24 @@ test('open-ended trim and autoSkipIntro validation and output naming', () => {
     'Audio/Procedural Law.mp3'
   );
 });
+
+test('validateExport accepts smart trim mode and optional encodeQuality while omitting balanced', () => {
+  assert.deepEqual(
+    validateExport({ audioFormat: null, trim: { start: 5, end: 20, mode: 'smart' } }),
+    { audioFormat: null, trim: { start: 5, end: 20, mode: 'smart' } }
+  );
+  assert.deepEqual(
+    validateExport({ audioFormat: null, trim: { start: 5, end: null, mode: 'smart', autoSkipIntro: true }, encodeQuality: 'balanced' }),
+    { audioFormat: null, trim: { start: 5, end: null, mode: 'smart', autoSkipIntro: true } }
+  );
+  assert.equal(
+    'encodeQuality' in validateExport({ audioFormat: 'm4a', trim: null, encodeQuality: 'balanced' }),
+    false
+  );
+  assert.deepEqual(
+    validateExport({ audioFormat: null, trim: { start: 5, end: 20, mode: 'smart' }, encodeQuality: 'high' }),
+    { audioFormat: null, trim: { start: 5, end: 20, mode: 'smart' }, encodeQuality: 'high' }
+  );
+  assert.equal(validateExport({ audioFormat: null, trim: null, encodeQuality: 'high' }), null);
+  assert.throws(() => validateExport({ audioFormat: 'mp3', trim: null, encodeQuality: 'ultra' }));
+});

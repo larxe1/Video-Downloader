@@ -716,7 +716,7 @@ const MANIFEST_MIME_TYPES = new Set([
 /**
  * Validate optional export processing options without mutating the caller's object.
  * @param {unknown} exportOptions
- * @returns {{ audioFormat: 'mp3' | 'm4a' | null, trim: { start: number, end: number | null, mode: 'fast' | 'precise', autoSkipIntro?: true } | null, hasProcessing: boolean }}
+ * @returns {{ audioFormat: 'mp3' | 'm4a' | null, trim: { start: number, end: number | null, mode: 'fast' | 'smart' | 'precise', autoSkipIntro?: true } | null, encodeQuality?: 'high', hasProcessing: boolean }}
  */
 export function validateExportOptions(exportOptions) {
   if (exportOptions === undefined || exportOptions === null) {
@@ -734,6 +734,14 @@ export function validateExportOptions(exportOptions) {
     audioFormat = exportOptions.audioFormat;
   }
 
+  let encodeQuality = null;
+  if (exportOptions.encodeQuality !== undefined && exportOptions.encodeQuality !== null && exportOptions.encodeQuality !== '') {
+    if (exportOptions.encodeQuality !== 'balanced' && exportOptions.encodeQuality !== 'high') {
+      throw new Error(`Unsupported encode quality: ${String(exportOptions.encodeQuality)}`);
+    }
+    encodeQuality = exportOptions.encodeQuality;
+  }
+
   let trim = null;
   if (exportOptions.trim !== undefined && exportOptions.trim !== null) {
     if (typeof exportOptions.trim !== 'object' || Array.isArray(exportOptions.trim)) {
@@ -741,7 +749,7 @@ export function validateExportOptions(exportOptions) {
     }
     const { start, end: rawEnd, mode, autoSkipIntro } = exportOptions.trim;
     const end = rawEnd == null ? null : rawEnd;
-    if (mode !== undefined && mode !== null && mode !== 'fast' && mode !== 'precise') {
+    if (mode !== undefined && mode !== null && mode !== 'fast' && mode !== 'smart' && mode !== 'precise') {
       throw new Error(`Unsupported trim mode: ${String(mode)}`);
     }
     if (end === null) {
@@ -763,6 +771,7 @@ export function validateExportOptions(exportOptions) {
   return {
     audioFormat,
     trim,
+    ...(encodeQuality === 'high' ? { encodeQuality: 'high' } : {}),
     hasProcessing: Boolean(audioFormat || trim)
   };
 }

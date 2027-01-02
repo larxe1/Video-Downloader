@@ -92,3 +92,89 @@ test('skipIntro settings normalize, validate, recover safely, and match domains 
   assert.equal(shouldApplySkipIntro(scoped, 'https://notyoutube.com/watch?v=1'), false);
   assert.equal(shouldApplySkipIntro(scoped, ''), false);
 });
+
+test('expanded maxHeight, smart skipIntroMode, codecPreference, and encodeQuality normalize cleanly', () => {
+  assert.equal(defaults.codecPreference, 'auto');
+  assert.equal(defaults.encodeQuality, 'balanced');
+
+  for (const h of [0, 480, 720, 1080, 1440, 2160]) {
+    assert.equal(normalizeSettings({ maxHeight: h }).maxHeight, h);
+  }
+  assert.equal(normalizeSettings({ maxHeight: 360 }).maxHeight, 0);
+  assert.equal(normalizeSettings({ skipIntroMode: 'smart' }).skipIntroMode, 'smart');
+  assert.equal(normalizeSettings({ codecPreference: 'compat' }).codecPreference, 'compat');
+  assert.equal(normalizeSettings({ codecPreference: 'modern' }).codecPreference, 'modern');
+  assert.equal(normalizeSettings({ codecPreference: 'invalid' }).codecPreference, 'auto');
+  assert.equal(normalizeSettings({ encodeQuality: 'high' }).encodeQuality, 'high');
+  assert.equal(normalizeSettings({ encodeQuality: 'ultra' }).encodeQuality, 'balanced');
+  assert.equal(readSettings({ maxHeight: 1440, skipIntroMode: 'smart', codecPreference: 'modern', encodeQuality: 'high' }).encodeQuality, 'high');
+});
+
+test('planTracks ranks video by codecPreference, handles 480p/1440p caps, ranks audio by channels/bandwidth, and exposes detailLabel', () => {
+  const dashParsed = {
+    videoTracks: [
+      { id: '1440_avc', height: 1440, frameRate: 30, bandwidth: 6000000, codecs: 'avc1.64002a', qualityLabel: '1440p', detailLabel: '1440p · H.264 · 6.0 Mbps' },
+      { id: '1080_avc_30', height: 1080, frameRate: 30, bandwidth: 5000000, codecs: 'avc1.640028', qualityLabel: '1080p', detailLabel: '1080p · H.264 · 5.0 Mbps' },
+      { id: '1080_hevc_30', height: 1080, frameRate: 30, bandwidth: 4200000, codecs: 'hvc1.1.6.L120', qualityLabel: '1080p', detailLabel: '1080p · HEVC · 4.2 Mbps' },
+      { id: '1080_vp9_60', height: 1080, frameRate: 60, bandwidth: 3500000, codecs: 'vp09.00.41.08', qualityLabel: '1080p', detailLabel: '1080p60 · VP9 · 3.5 Mbps' },
+      { id: '1080_av1_30', height: 1080, frameRate: 30, bandwidth: 3000000, codecs: 'av01.0.08M.08', qualityLabel: '1080p', detailLabel: '1080p · AV1 · 3.0 Mbps' },
+      { id: '480_avc', height: 480, frameRate: 30, bandwidth: 1000000, codecs: 'avc1.4d401f', qualityLabel: '480p' }
+    ],
+    audioTracks: [
+      { id: 'en_stereo_128', lang: 'en', channels: 2, bandwidth: 128000 },
+      { id: 'en_51_384', lang: 'en', channels: 6, bandwidth: 384000 },
+      { id: 'en_stereo_256', lang: 'en', channels: 2, bandwidth: 256000 },
+      { id: 'ja_stereo_128', lang: 'ja', channels: 2, bandwidth: 128000 },
+      { id: 'ja_stereo_256', lang: 'ja', channels: 2, bandwidth: 256000 }
+    ]
+  };
+
+  // 1440p cap picks 1440p track and exposes detailLabel
+  const cap1440 = planTracks('dash', dashParsed, {}, normalizeSettings({ maxHeight: 1440 }));
+  assert.equal(cap1440.videoTrackId, '1440_avc');
+  assert.equal(cap1440.qualityLabel, '1440p');
+  assert.equal(cap1440.detailLabel, '1440p · H.264 · 6.0 Mbps');
+  // Audio prefers 6ch 5.1 over stereo
+  assert.equal(cap1440.audioTrackId, 'en_51_384');
+
+  // 480p cap picks 480p; strict cap throws if nothing fits
+  const cap480 = planTracks('dash', dashParsed, {}, normalizeSettings({ maxHeight: 480 }));
+  assert.equal(cap480.videoTrackId, '480_avc');
+  assert.throws(
+    () => planTracks('dash', { videoTracks: [dashParsed.videoTracks[0]] }, {}, normalizeSettings({ maxHeight: 480 })),
+    /resolution limit/
+  );
+
+  // 'auto' at 1080p: prefers 60fps (>= 48) over 30fps
+  const auto1080 = planTracks('dash', dashParsed, {}, normalizeSettings({ maxHeight: 1080, codecPreference: 'auto' }));
+  assert.equal(auto1080.videoTrackId, '1080_vp9_60');
+
+  // 'auto' among same fps tier: HEVC 4.2M * 1.35 = 5.67M beats H.264 5.0M * 1.0 = 5.0M
+  const no60 = { ...dashParsed, videoTracks: dashParsed.videoTracks.filter(v => v.id !== '1080_vp9_60') };
+  const autoEff = planTracks('dash', no60, {}, normalizeSettings({ maxHeight: 1080, codecPreference: 'auto' }));
+  assert.equal(autoEff.videoTrackId, '1080_hevc_30');
+
+  // 'compat' at 1080p: prefers H.264 even over 60fps VP9/HEVC/AV1
+  const compat1080 = planTracks('dash', dashParsed, {}, normalizeSettings({ maxHeight: 1080, codecPreference: 'compat' }));
+  assert.equal(compat1080.videoTrackId, '1080_avc_30');
+
+  // 'modern' at 1080p: prefers AV1 > HEVC > VP9 > H.264
+  const modern1080 = planTracks('dash', dashParsed, {}, normalizeSettings({ maxHeight: 1080, codecPreference: 'modern' }));
+  assert.equal(modern1080.videoTrackId, '1080_av1_30');
+
+  // Language-matched audio prefers higher bandwidth when channels tie
+  const jaPick = planTracks('dash', dashParsed, {}, normalizeSettings({ audioLanguage: 'ja' }));
+  assert.equal(jaPick.audioTrackId, 'ja_stereo_256');
+
+  // HLS default language audio picks higher channels within default language without jumping languages
+  const hlsAudioParsed = {
+    variants: [{ url: 'https://example.test/v.m3u8', height: 1080, audioGroupId: 'a', audioUri: 'https://example.test/en2.m3u8' }],
+    audioTracks: [
+      { groupId: 'a', language: 'en', isDefault: true, channels: 2, bandwidth: 128000, uri: 'https://example.test/en2.m3u8' },
+      { groupId: 'a', language: 'en', isDefault: false, channels: 6, bandwidth: 384000, uri: 'https://example.test/en51.m3u8' },
+      { groupId: 'a', language: 'es', isDefault: false, channels: 8, bandwidth: 512000, uri: 'https://example.test/es71.m3u8' }
+    ]
+  };
+  const hlsDefault = planTracks('hls', hlsAudioParsed, {}, normalizeSettings({}));
+  assert.equal(hlsDefault.audioUrl, 'https://example.test/en51.m3u8');
+});

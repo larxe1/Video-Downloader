@@ -247,6 +247,8 @@ class FakeDocument {
       'empty-desc': 'p',
       'opt-max-concurrent': 'select',
       'opt-max-height': 'select',
+      'opt-codec-preference': 'select',
+      'opt-encode-quality': 'select',
       'opt-output-format': 'select',
       'opt-audio-lang': 'input',
       'opt-subtitle-mode': 'select',
@@ -289,13 +291,43 @@ class FakeDocument {
     }
     this.getElementById('opt-max-concurrent').value = '2';
 
-    for (const [v, label] of [['0', 'Best'], ['2160', '2160p (4K)'], ['1080', '1080p'], ['720', '720p']]) {
+    for (const [v, label] of [
+      ['0', 'Best'],
+      ['2160', '2160p (4K)'],
+      ['1440', '1440p (2K)'],
+      ['1080', '1080p'],
+      ['720', '720p'],
+      ['480', '480p']
+    ]) {
       const opt = this.createElement('option');
       opt.value = v;
       opt.textContent = label;
       this.getElementById('opt-max-height').appendChild(opt);
     }
     this.getElementById('opt-max-height').value = '0';
+
+    for (const [v, label] of [
+      ['auto', 'Auto (best quality)'],
+      ['compat', 'Compatibility (H.264)'],
+      ['modern', 'Modern (AV1 / HEVC / VP9)']
+    ]) {
+      const opt = this.createElement('option');
+      opt.value = v;
+      opt.textContent = label;
+      this.getElementById('opt-codec-preference').appendChild(opt);
+    }
+    this.getElementById('opt-codec-preference').value = 'auto';
+
+    for (const [v, label] of [
+      ['balanced', 'Balanced (faster)'],
+      ['high', 'High quality (slower)']
+    ]) {
+      const opt = this.createElement('option');
+      opt.value = v;
+      opt.textContent = label;
+      this.getElementById('opt-encode-quality').appendChild(opt);
+    }
+    this.getElementById('opt-encode-quality').value = 'balanced';
 
     for (const [v, label] of [['mp4', 'MP4'], ['mkv', 'MKV (Companion)']]) {
       const opt = this.createElement('option');
@@ -325,7 +357,11 @@ class FakeDocument {
     this.getElementById('opt-hide-ads').checked = false;
     this.getElementById('opt-history-enabled').checked = false;
 
-    for (const [v, label] of [['fast', 'Fast (keyframe)'], ['precise', 'Precise (re-encode)']]) {
+    for (const [v, label] of [
+      ['fast', 'Fast (keyframe)'],
+      ['smart', 'Smart (exact, fast)'],
+      ['precise', 'Precise (re-encode)']
+    ]) {
       const opt = this.createElement('option');
       opt.value = v;
       opt.textContent = label;
@@ -506,6 +542,8 @@ test('popup.html contains all smart settings controls with conservative defaults
   const requiredIds = [
     'opt-max-concurrent',
     'opt-max-height',
+    'opt-codec-preference',
+    'opt-encode-quality',
     'opt-output-format',
     'opt-audio-lang',
     'opt-subtitle-mode',
@@ -535,6 +573,14 @@ test('popup.html contains all smart settings controls with conservative defaults
   assert.match(popupHtml, /id="opt-subfolder"[^>]*value="FreeVideoDownloader"/);
   assert.match(popupHtml, /id="opt-skip-intro-sec"[^>]*min="0"[^>]*max="3600"[^>]*step="1"[^>]*value="0"/);
   assert.match(popupHtml, /id="opt-skip-intro-mode"/);
+  assert.match(popupHtml, /<option value="1440">1440p \(2K\)<\/option>/);
+  assert.match(popupHtml, /<option value="480">480p<\/option>/);
+  assert.match(popupHtml, /<option value="smart">Smart \(exact, fast\)<\/option>/);
+  assert.match(popupHtml, /<option value="auto" selected>Auto \(best quality\)<\/option>/);
+  assert.match(popupHtml, /<option value="compat">Compatibility \(H\.264\)<\/option>/);
+  assert.match(popupHtml, /<option value="modern">Modern \(AV1 \/ HEVC \/ VP9\)<\/option>/);
+  assert.match(popupHtml, /<option value="balanced" selected>Balanced \(faster\)<\/option>/);
+  assert.match(popupHtml, /<option value="high">High quality \(slower\)<\/option>/);
   assert.match(popupHtml, /id="opt-skip-intro-domains"[^>]*placeholder="All sites if blank \(e\.g\. example\.com\)"/);
   assert.match(popupCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
 });
@@ -599,6 +645,8 @@ test('settings load, save, validate safely, and never report false Saved', async
     assert.deepEqual(saveMsg.settings, {
       maxConcurrent: 3,
       maxHeight: 1080,
+      codecPreference: 'auto',
+      encodeQuality: 'balanced',
       outputFormat: 'mkv',
       audioLanguage: 'en-US',
       subtitleMode: 'sidecar',
@@ -2394,6 +2442,217 @@ test('renderVideos replaces card cleanly without duplicates when controlsSig cha
       mseCards[0].queryOne((el) => el.textContent === 'Companion required'),
       null
     );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('new quality settings (1440p, 480p, smart, codecPreference, encodeQuality) save and warn honestly', async () => {
+  const fx = await loadPopupFixture({
+    initialState: {
+      companion: { connected: true, supportsOpenEndTrim: true, supportsSmartCut: false }
+    }
+  });
+
+  try {
+    const { doc, sentMessages } = fx;
+    doc.getElementById('opt-max-height').value = '1440';
+    doc.getElementById('opt-codec-preference').value = 'modern';
+    doc.getElementById('opt-encode-quality').value = 'high';
+    doc.getElementById('opt-skip-intro-sec').value = '15';
+    doc.getElementById('opt-skip-intro-mode').value = 'smart';
+    await doc.getElementById('opt-skip-intro-mode').dispatch('change');
+
+    const saveMsg = sentMessages.filter((m) => m.type === 'SAVE_SETTINGS').at(-1);
+    assert.equal(saveMsg.settings.maxHeight, 1440);
+    assert.equal(saveMsg.settings.codecPreference, 'modern');
+    assert.equal(saveMsg.settings.encodeQuality, 'high');
+    assert.equal(saveMsg.settings.skipIntroMode, 'smart');
+    assert.equal(doc.getElementById('settings-hint').hidden, false);
+    assert.match(doc.getElementById('settings-hint').textContent, /Smart cut needs the updated FFmpeg Companion/i);
+
+    doc.getElementById('opt-max-height').value = '480';
+    doc.getElementById('opt-codec-preference').value = 'compat';
+    await doc.getElementById('opt-codec-preference').dispatch('change');
+    const saveMsg2 = sentMessages.filter((m) => m.type === 'SAVE_SETTINGS').at(-1);
+    assert.equal(saveMsg2.settings.maxHeight, 480);
+    assert.equal(saveMsg2.settings.codecPreference, 'compat');
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('intro-frame thumbnail yields to pageThumbnail and refreshes when post-intro frame arrives', async () => {
+  const fx = await loadPopupFixture({
+    initialState: {
+      meta: {
+        pageThumbnail: 'https://cdn.example.com/poster-og.jpg'
+      },
+      items: [
+        {
+          id: 'vid-intro',
+          kind: 'direct',
+          url: 'https://cdn.example.com/show.mp4',
+          title: 'Show',
+          formatLabel: 'MP4',
+          ext: 'mp4',
+          frameThumbnail: 'data:image/jpeg;base64,INTRO',
+          frameTimeSec: 1.2,
+          isIntroFrame: true
+        }
+      ]
+    }
+  });
+
+  try {
+    const { doc } = fx;
+    const card = doc.getElementById('videos-list').children[0];
+    const img1 = card.queryOne((el) => el.classList.contains('media-thumb-img'));
+    assert.ok(img1);
+    assert.equal(img1.src, 'https://cdn.example.com/poster-og.jpg');
+
+    // Post-intro frame replaces intro frame and moves ahead of pageThumbnail
+    fx.setState({
+      items: [
+        {
+          id: 'vid-intro',
+          kind: 'direct',
+          url: 'https://cdn.example.com/show.mp4',
+          title: 'Show',
+          formatLabel: 'MP4',
+          ext: 'mp4',
+          frameThumbnail: 'data:image/webp;base64,POSTINTRO',
+          frameTimeSec: 8.5,
+          isIntroFrame: false
+        }
+      ]
+    });
+    await fx.emitStorageChange({ tabMedia: { newValue: {} } }, 'session');
+
+    const img2 = doc.getElementById('videos-list').children[0]
+      .queryOne((el) => el.classList.contains('media-thumb-img'));
+    assert.ok(img2);
+    assert.equal(img2.src, 'data:image/webp;base64,POSTINTRO');
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('inline card rename updates title in-place without closing dirty More panel and passes filenameOverride', async () => {
+  const fx = await loadPopupFixture({
+    initialState: {
+      companion: { connected: true, supportsAudioExport: true, supportsTrim: true, supportsOpenEndTrim: true, supportsSmartCut: true },
+      meta: { siteName: 'ExampleTV' },
+      items: [
+        {
+          id: 'dir-ren',
+          kind: 'direct',
+          url: 'https://cdn.example.com/ep1.mp4',
+          title: 'Episode 1 - ExampleTV',
+          formatLabel: 'MP4',
+          ext: 'mp4',
+          subtitleTracks: [{ id: 's1', lang: 'en', label: 'English', url: 'https://cdn.example.com/en.vtt' }]
+        },
+        {
+          id: 'hls-ren',
+          kind: 'hls',
+          url: 'https://cdn.example.com/ep2.m3u8',
+          title: 'Episode 2',
+          formatLabel: 'HLS'
+        }
+      ]
+    },
+    onMessage: async (msg) => {
+      if (msg.type === 'START_DIRECT_DOWNLOAD') return { ok: true, filename: 'out.mp4' };
+      if (msg.type === 'START_HLS_DOWNLOAD') return { ok: true, filename: 'out.mp4' };
+      if (msg.type === 'START_BATCH') return { ok: true, count: msg.items.length, queued: 0 };
+      if (msg.type === 'INSPECT_HLS') {
+        return {
+          ok: true,
+          parsed: {
+            type: 'master',
+            totalDuration: 100,
+            variants: [
+              {
+                url: 'https://cdn.example.com/1080.m3u8',
+                height: 1080,
+                bandwidth: 4_000_000,
+                qualityLabel: '1080p',
+                detailLabel: '1080p60 HDR · HEVC · 4.0 Mbps',
+                audioGroupId: 'a1'
+              }
+            ],
+            audioTracks: [
+              { groupId: 'a1', name: 'English', language: 'en', channels: 6, bandwidth: 384_000, uri: 'https://cdn.example.com/en.m3u8', isDefault: true },
+              { groupId: 'a1', name: 'Spanish', language: 'es', channels: 2, uri: 'https://cdn.example.com/es.m3u8', isDefault: false }
+            ],
+            subtitleTracks: []
+          }
+        };
+      }
+      return undefined;
+    }
+  });
+
+  try {
+    const { doc, sentMessages } = fx;
+    const cards = doc.getElementById('videos-list').children;
+    const directCard = cards[0];
+    const hlsCard = cards[1];
+
+    // Open More panel and dirty a clip input (dispatch on exportMount to simulate bubbling in FakeElement)
+    await directCard.queryOne((el) => el.tagName === 'BUTTON' && el.textContent === 'More').click();
+    const exportMount = directCard.queryOne((el) => el.classList.contains('export-panel-mount'));
+    const clipStartInput = exportMount.queryOne((el) => (el.getAttribute('aria-label') || '').includes('clip start time'));
+    clipStartInput.value = '10';
+    await clipStartInput.dispatch('input');
+    await exportMount.dispatch('input');
+    const panelBefore = exportMount.children[0];
+
+    // Click rename button -> Escape cancels
+    await directCard.queryOne((el) => el.classList.contains('media-rename-btn')).click();
+    let titleInput = directCard.queryOne((el) => el.classList.contains('media-title-input'));
+    assert.ok(titleInput);
+    titleInput.value = 'Cancelled Name';
+    const escHandlers = titleInput.listeners.get('keydown') || [];
+    for (const h of escHandlers) await h({ key: 'Escape', preventDefault() {} });
+    assert.equal(directCard.queryOne((el) => el.classList.contains('media-title-input')), null);
+    assert.notEqual(directCard.queryOne((el) => el.classList.contains('media-title')).textContent, 'Cancelled Name');
+
+    // Click rename button -> Enter commits in-place WITHOUT tearing down dirty More panel
+    await directCard.queryOne((el) => el.classList.contains('media-rename-btn')).click();
+    titleInput = directCard.queryOne((el) => el.classList.contains('media-title-input'));
+    titleInput.value = 'Custom Episode One';
+    const enterHandlers = titleInput.listeners.get('keydown') || [];
+    for (const h of enterHandlers) await h({ key: 'Enter', preventDefault() {} });
+
+    assert.equal(directCard.queryOne((el) => el.classList.contains('media-title')).textContent, 'Custom Episode One');
+    assert.equal(exportMount.children[0] === panelBefore, true, 'dirty More panel must stay intact');
+    assert.equal(clipStartInput.value, '10');
+
+    // Quick download sends filenameOverride
+    await directCard.queryOne((el) => el.tagName === 'BUTTON' && el.textContent === 'Download').click();
+    const directMsg = sentMessages.filter((m) => m.type === 'START_DIRECT_DOWNLOAD').at(-1);
+    assert.equal(directMsg.filenameOverride, 'Custom Episode One');
+    assert.equal(directMsg.title, 'Custom Episode One');
+
+    // Batch download sends filenameOverride for renamed item only
+    await doc.getElementById('select-all-btn').click();
+    await doc.getElementById('batch-download-btn').click();
+    const batchMsg = sentMessages.filter((m) => m.type === 'START_BATCH').at(-1);
+    const batchDirect = batchMsg.items.find((i) => i.type === 'START_DIRECT_DOWNLOAD');
+    const batchHls = batchMsg.items.find((i) => i.type === 'START_HLS_DOWNLOAD');
+    assert.equal(batchDirect.filenameOverride, 'Custom Episode One');
+    assert.equal('filenameOverride' in batchHls, false);
+
+    // Enriched HLS variant & audio labels
+    await hlsCard.queryOne((el) => el.tagName === 'BUTTON' && el.textContent === 'Qualities').click();
+    await flushMicrotasks();
+    const qSel = hlsCard.queryOne((el) => el.tagName === 'SELECT' && /Quality$/.test(el.getAttribute('aria-label') || ''));
+    const aSel = hlsCard.queryOne((el) => el.tagName === 'SELECT' && /Audio track$/.test(el.getAttribute('aria-label') || ''));
+    assert.match(qSel.children[0].textContent, /1080p60 HDR · HEVC · 4\.0 Mbps/);
+    assert.equal(aSel.children[1].textContent, 'English · 5.1 · 384 kbps · Default');
+    assert.equal(aSel.children[2].textContent, 'Spanish (es)');
   } finally {
     fx.cleanup();
   }

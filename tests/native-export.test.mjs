@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { createCompanionSession, findBinary } from '../native-host/host.mjs';
-import { exportPlan, readExport, checkResult } from '../native-host/export.mjs';
+import { exportPlan, readExport, checkResult, isHdrOr10Bit, buildVideoEncodeArgs } from '../native-host/export.mjs';
 
 test('audio copy recovery, direct ADTS handling, and accurate audio cuts from muxed inputs', () => {
   const source = {container:'direct',path:'fixture.direct',probe:{
@@ -254,6 +254,7 @@ describe('native-host export (M4A/MP3 + fast/precise trim)', () => {
       assert.equal(pong.supportsAudioExport, HAS_MEDIA_TOOLS);
       assert.equal(pong.supportsTrim, HAS_MEDIA_TOOLS);
       assert.equal(pong.supportsOpenEndTrim, HAS_MEDIA_TOOLS);
+      assert.equal(pong.supportsSmartCut, HAS_MEDIA_TOOLS);
       assert.equal(path.resolve(pong.downloadsDir), path.resolve(tmpDownloads));
     } finally {
       await harness.cleanup();
@@ -1154,6 +1155,348 @@ describe('native-host export (M4A/MP3 + fast/precise trim)', () => {
           assert.ok(dur >= 2.7 && dur <= 3.3, `Expected uncut ~3s M4A, got ${dur}`);
           assert.ok(done.warnings.some((w) => /^Skipped intro cut \(10s\) because video is only 3(\.\d)?s long; saved uncut\.$/.test(w)),
             `Expected uncut warning, got ${JSON.stringify(done.warnings)}`);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+    }
+  );
+
+  test('isHdrOr10Bit, buildVideoEncodeArgs, encodeQuality high, and video-only transcode audio copy in exportPlan', () => {
+    assert.equal(isHdrOr10Bit(null), false);
+    assert.equal(isHdrOr10Bit({ pix_fmt: 'yuv420p', color_transfer: 'bt709' }), false);
+    assert.equal(isHdrOr10Bit({ pix_fmt: 'yuv420p10le' }), true);
+    assert.equal(isHdrOr10Bit({ pix_fmt: 'p010le' }), true);
+    assert.equal(isHdrOr10Bit({ pix_fmt: 'yuv420p', color_transfer: 'smpte2084' }), true);
+    assert.equal(isHdrOr10Bit({ pix_fmt: 'yuv420p', color_transfer: 'arib-std-b67' }), true);
+
+    const hdrStream = {
+      codec_type: 'video',
+      codec_name: 'hevc',
+      pix_fmt: 'yuv420p10le',
+      color_transfer: 'smpte2084',
+      color_primaries: 'bt2020',
+      color_space: 'bt2020nc'
+    };
+
+    // Balanced SDR
+    const sdrBal = buildVideoEncodeArgs({ pix_fmt: 'yuv420p' }, { format: 'mp4', encodeQuality: 'balanced' });
+    assert.deepEqual(sdrBal.args, ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p']);
+    assert.equal(sdrBal.audioBitrate, '192k');
+    assert.deepEqual(sdrBal.warnings, []);
+
+    // High SDR
+    const sdrHigh = buildVideoEncodeArgs({ pix_fmt: 'yuv420p' }, { format: 'mp4', encodeQuality: 'high' });
+    assert.deepEqual(sdrHigh.args, ['-c:v', 'libx264', '-preset', 'medium', '-crf', '16', '-pix_fmt', 'yuv420p']);
+    assert.equal(sdrHigh.audioBitrate, '256k');
+
+    // Balanced & High HDR in MKV -> libx265 yuv420p10le + color tags
+    const hdrMkvBal = buildVideoEncodeArgs(hdrStream, { format: 'mkv', encodeQuality: 'balanced' });
+    assert.equal(hdrMkvBal.args[hdrMkvBal.args.indexOf('-c:v') + 1], 'libx265');
+    assert.equal(hdrMkvBal.args[hdrMkvBal.args.indexOf('-preset') + 1], 'fast');
+    assert.equal(hdrMkvBal.args[hdrMkvBal.args.indexOf('-crf') + 1], '20');
+    assert.equal(hdrMkvBal.args[hdrMkvBal.args.indexOf('-pix_fmt') + 1], 'yuv420p10le');
+    assert.equal(hdrMkvBal.args[hdrMkvBal.args.indexOf('-color_trc') + 1], 'smpte2084');
+    assert.equal(hdrMkvBal.args[hdrMkvBal.args.indexOf('-color_primaries') + 1], 'bt2020');
+    assert.equal(hdrMkvBal.args[hdrMkvBal.args.indexOf('-colorspace') + 1], 'bt2020nc');
+    assert.deepEqual(hdrMkvBal.warnings, []);
+
+    const hdrMkvHigh = buildVideoEncodeArgs(hdrStream, { format: 'mkv', encodeQuality: 'high' });
+    assert.equal(hdrMkvHigh.args[hdrMkvHigh.args.indexOf('-c:v') + 1], 'libx265');
+    assert.equal(hdrMkvHigh.args[hdrMkvHigh.args.indexOf('-preset') + 1], 'medium');
+    assert.equal(hdrMkvHigh.args[hdrMkvHigh.args.indexOf('-crf') + 1], '18');
+    assert.equal(hdrMkvHigh.audioBitrate, '256k');
+
+    // HDR in MP4 -> 8-bit H.264 + color tags + honest warning
+    const hdrMp4 = buildVideoEncodeArgs(hdrStream, { format: 'mp4', encodeQuality: 'balanced' });
+    assert.equal(hdrMp4.args[hdrMp4.args.indexOf('-c:v') + 1], 'libx264');
+    assert.equal(hdrMp4.args[hdrMp4.args.indexOf('-pix_fmt') + 1], 'yuv420p');
+    assert.equal(hdrMp4.args[hdrMp4.args.indexOf('-color_trc') + 1], 'smpte2084');
+    assert.deepEqual(hdrMp4.warnings, [
+      'Converted 10-bit/HDR source to 8-bit H.264 for MP4 compatibility; use MKV format to preserve 10-bit HDR.'
+    ]);
+
+    // readExport accepts smart trim mode and optional encodeQuality (omits balanced)
+    assert.deepEqual(
+      readExport({ audioFormat: null, trim: { start: 1.5, end: 4.5, mode: 'smart' } }),
+      { audioFormat: null, trim: { start: 1.5, end: 4.5, mode: 'smart' } }
+    );
+    assert.deepEqual(
+      readExport({ audioFormat: null, trim: { start: 1.5, end: 4.5, mode: 'smart' }, encodeQuality: 'balanced' }),
+      { audioFormat: null, trim: { start: 1.5, end: 4.5, mode: 'smart' } }
+    );
+    assert.deepEqual(
+      readExport({ audioFormat: null, trim: { start: 1.5, end: 4.5, mode: 'precise' }, encodeQuality: 'high' }),
+      { audioFormat: null, trim: { start: 1.5, end: 4.5, mode: 'precise' }, encodeQuality: 'high' }
+    );
+    assert.throws(() => readExport({ audioFormat: 'm4a', trim: null, encodeQuality: 'max' }));
+
+    // exportPlan with encodeQuality: 'high' uses medium/crf 16 + aac 256k
+    const srcMp4 = {
+      container: 'mp4',
+      path: 'in.mp4',
+      isConcatList: false,
+      probe: {
+        streams: [
+          { codec_type: 'video', codec_name: 'h264', pix_fmt: 'yuv420p' },
+          { codec_type: 'audio', codec_name: 'aac' }
+        ],
+        format: { duration: 10 }
+      }
+    };
+    const highTrim = exportPlan({
+      videoInput: srcMp4,
+      output: 'out.mp4',
+      format: 'mp4',
+      forceVideoTranscode: false,
+      options: { audioFormat: null, trim: { start: 1, end: 4, mode: 'precise' }, encodeQuality: 'high' }
+    });
+    assert.equal(highTrim.args[highTrim.args.indexOf('-preset') + 1], 'medium');
+    assert.equal(highTrim.args[highTrim.args.indexOf('-crf') + 1], '16');
+    assert.equal(highTrim.args[highTrim.args.indexOf('-b:a') + 1], '256k');
+
+    // Audio copy on video-only transcode (!audioFormat && !copyVideo && !effectiveTrim), with aac_adtstoasc for TS/AAC
+    const srcTs = {
+      container: 'ts',
+      path: 'in.ts',
+      isConcatList: false,
+      probe: {
+        streams: [
+          { codec_type: 'video', codec_name: 'h264', pix_fmt: 'yuv420p' },
+          { codec_type: 'audio', codec_name: 'aac' }
+        ],
+        format: { format_name: 'mpegts', duration: 5 }
+      }
+    };
+    const vidOnlyTranscode = exportPlan({
+      videoInput: srcTs,
+      output: 'out.mp4',
+      format: 'mp4',
+      forceVideoTranscode: true,
+      options: { audioFormat: null, trim: { start: 10, end: null, mode: 'fast', autoSkipIntro: true } }
+    });
+    assert.equal(vidOnlyTranscode.skippedTrim, true);
+    assert.equal(vidOnlyTranscode.videoCopyUsed, false);
+    assert.equal(vidOnlyTranscode.audioCopyUsed, true);
+    assert.equal(vidOnlyTranscode.args[vidOnlyTranscode.args.indexOf('-c:a') + 1], 'copy');
+    assert.ok(vidOnlyTranscode.args.includes('aac_adtstoasc'));
+  });
+
+  test(
+    'real FFmpeg Smart Cut achieves exact duration with stream-copied remainder (bounded, open-ended, TS) and falls back cleanly',
+    { skip: !HAS_MEDIA_TOOLS ? 'ffmpeg/ffprobe unavailable' : false },
+    async () => {
+      // 1. Bounded Smart Cut on 6s H.264 MP4 (keyframes at 0,1,2,3,4,5; start=1.4, end=4.6 -> exact 3.2s)
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('smart_mp4_bounded');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'smart_bounded.mp4',
+            subfolder: 'SmartCut',
+            outputFormat: 'mp4',
+            videoContainer: 'mp4',
+            hasAudio: false,
+            exportOptions: { audioFormat: null, trim: { start: 1.4, end: 4.6, mode: 'smart' } }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, fixtures.muxed6sMp4, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, `smart_mp4_bounded: ${JSON.stringify(replies)}`);
+          assert.ok(
+            done.warnings.includes('Smart cut: exact start with stream-copied remainder.'),
+            `Expected smart cut success warning, got ${JSON.stringify(done.warnings)}`
+          );
+          const probe = await probeMedia(done.outputPath);
+          assert.ok(probe.streams.some((s) => s.codec_type === 'video' && s.codec_name === 'h264'));
+          assert.ok(probe.streams.some((s) => s.codec_type === 'audio' && s.codec_name === 'aac'));
+          const dur = getDuration(probe);
+          assert.ok(Math.abs(dur - 3.2) < 0.35, `Expected ~3.2s smart cut, got ${dur}`);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+
+      // 2. Open-ended Smart Cut on 6s H.264 MP4 (start=1.4, end=null -> ~4.6s) with encodeQuality: 'high'
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('smart_mp4_open_high');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'smart_open.mp4',
+            subfolder: 'SmartCut',
+            outputFormat: 'mp4',
+            videoContainer: 'mp4',
+            hasAudio: false,
+            exportOptions: { audioFormat: null, trim: { start: 1.4, end: null, mode: 'smart', autoSkipIntro: true }, encodeQuality: 'high' }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, fixtures.muxed6sMp4, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, `smart_mp4_open_high: ${JSON.stringify(replies)}`);
+          assert.ok(done.warnings.includes('Smart cut: exact start with stream-copied remainder.'));
+          const dur = getDuration(await probeMedia(done.outputPath));
+          assert.ok(Math.abs(dur - 4.6) < 0.4, `Expected ~4.6s open smart cut, got ${dur}`);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+
+      // 3. Smart Cut on MPEG-TS with non-zero start_time (muxdelay 1.4s) -> exact ~3.2s
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('smart_ts_bounded');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'smart_ts.mp4',
+            subfolder: 'SmartCut',
+            outputFormat: 'mp4',
+            videoContainer: 'ts',
+            hasAudio: false,
+            exportOptions: { audioFormat: null, trim: { start: 1.4, end: 4.6, mode: 'smart' } }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, fixtures.muxed6sTs, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, `smart_ts_bounded: ${JSON.stringify(replies)}`);
+          assert.ok(
+            done.warnings.includes('Smart cut: exact start with stream-copied remainder.'),
+            `Expected TS smart cut success warning, got ${JSON.stringify(done.warnings)}`
+          );
+          const dur = getDuration(await probeMedia(done.outputPath));
+          assert.ok(Math.abs(dur - 3.2) < 0.4, `Expected ~3.2s TS smart cut, got ${dur}`);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+
+      // 4. Smart Cut fallback when clip lies inside a single GOP (no interior keyframe between 1.2s and 1.8s)
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('smart_fallback_nogop');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'smart_fallback.mp4',
+            subfolder: 'SmartCut',
+            outputFormat: 'mp4',
+            videoContainer: 'mp4',
+            hasAudio: false,
+            exportOptions: { audioFormat: null, trim: { start: 1.2, end: 1.8, mode: 'smart' } }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, fixtures.muxed6sMp4, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, `smart_fallback_nogop: ${JSON.stringify(replies)}`);
+          assert.ok(
+            done.warnings.includes('Smart cut fell back to precise re-encode for this source.'),
+            `Expected fallback warning, got ${JSON.stringify(done.warnings)}`
+          );
+          const dur = getDuration(await probeMedia(done.outputPath));
+          assert.ok(Math.abs(dur - 0.6) < 0.35, `Expected ~0.6s fallback cut, got ${dur}`);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+
+      // 5. Real 10-bit HDR HEVC source: MKV precise trim preserves 10-bit yuv420p10le + PQ transfer; MP4 converts to 8-bit with honest warning
+      const hdr10Mkv = path.join(fixturesDir, 'hdr10_3s.mkv');
+      await runFfmpeg([
+        '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=25:duration=3',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=3',
+        '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le',
+        '-x265-params', 'colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc',
+        '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc',
+        '-c:a', 'aac', '-b:a', '128k',
+        hdr10Mkv
+      ]);
+
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('hdr10_mkv');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'hdr_keep.mkv',
+            subfolder: 'HDR',
+            outputFormat: 'mkv',
+            videoContainer: 'direct',
+            hasAudio: false,
+            exportOptions: { audioFormat: null, trim: { start: 0.5, end: 2.0, mode: 'precise' }, encodeQuality: 'high' }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, hdr10Mkv, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, `hdr10_mkv: ${JSON.stringify(replies)}`);
+          const { stdout } = await execFileAsync(FFPROBE_PATH, [
+            '-v', 'error',
+            '-show_entries', 'stream=codec_type,codec_name,pix_fmt,color_transfer,color_primaries:format=duration',
+            '-of', 'json',
+            done.outputPath
+          ], { timeout: CMD_TIMEOUT_MS, windowsHide: true });
+          const probe = JSON.parse(stdout);
+          const vs = probe.streams.find((s) => s.codec_type === 'video');
+          assert.equal(vs.codec_name, 'hevc');
+          assert.equal(vs.pix_fmt, 'yuv420p10le');
+          assert.equal(vs.color_transfer, 'smpte2084');
+          assert.ok(Math.abs(Number(probe.format.duration) - 1.5) < 0.35);
+          await assertCleanJobState(harness, jobId, tmpDownloads);
+        } finally {
+          await harness.cleanup();
+        }
+      }
+
+      {
+        const harness = createHarness();
+        const jobId = nextJobId('hdr10_mp4');
+        try {
+          const [started] = await harness.send({
+            type: 'start_job',
+            jobId,
+            filename: 'hdr_mp4.mp4',
+            subfolder: 'HDR',
+            outputFormat: 'mp4',
+            videoContainer: 'direct',
+            hasAudio: false,
+            exportOptions: { audioFormat: null, trim: { start: 0.5, end: 2.0, mode: 'precise' } }
+          });
+          assert.equal(started.ok, true);
+          await streamFile(harness, jobId, hdr10Mkv, 'video', 0);
+          const replies = await harness.send({ type: 'finish_job', jobId });
+          const done = replies.find((m) => m.type === 'job_done');
+          assert.ok(done && done.ok === true, `hdr10_mp4: ${JSON.stringify(replies)}`);
+          assert.ok(
+            done.warnings.includes('Converted 10-bit/HDR source to 8-bit H.264 for MP4 compatibility; use MKV format to preserve 10-bit HDR.'),
+            `Expected HDR MP4 warning, got ${JSON.stringify(done.warnings)}`
+          );
+          const { stdout } = await execFileAsync(FFPROBE_PATH, [
+            '-v', 'error',
+            '-show_entries', 'stream=codec_type,codec_name,pix_fmt:format=duration',
+            '-of', 'json',
+            done.outputPath
+          ], { timeout: CMD_TIMEOUT_MS, windowsHide: true });
+          const probe = JSON.parse(stdout);
+          const vs = probe.streams.find((s) => s.codec_type === 'video');
+          assert.equal(vs.codec_name, 'h264');
+          assert.equal(vs.pix_fmt, 'yuv420p');
           await assertCleanJobState(harness, jobId, tmpDownloads);
         } finally {
           await harness.cleanup();

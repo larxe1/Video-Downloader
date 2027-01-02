@@ -14,12 +14,24 @@
   const initialPageUrl = location.href;
   const listenerController = new AbortController();
   const MAX_FRAME_DATA_URL_LENGTH = 40000;
-  const MAX_FRAME_WIDTH = 160;
+  const MAX_FRAME_WIDTH = 320;
   const MAX_SNIFFED_MANIFESTS = 50;
   const EXPORT_TIMEOUT_MS = 30000;
+  const PLAYER_TITLE_SELECTORS = [
+    '.vjs-title-bar-title',
+    '.jw-title-primary',
+    '.plyr__title',
+    '[data-testid="video-title"]'
+  ];
+  const TITLE_STOP_WORDS = new Set([
+    'the', 'and', 'for', 'with', 'from', 'this', 'that', 'are', 'was',
+    'video', 'watch', 'free', 'online', 'official', 'full', 'new', 'you', 'your'
+  ]);
 
   let hasActiveDrm = false;
   let drmKeySystem = null;
+  let skipIntroSec = 0;
+  const introRefreshedVideos = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
   const sniffedManifests = [];
   const sniffedManifestSet = new Set();
   const mseStreams = new Map();
@@ -27,6 +39,45 @@
   let exportCounter = 0;
   let mutationObserver = null;
   let titleObserver = null;
+
+  function updateSkipIntroSec(raw) {
+    const n = Number(raw);
+    skipIntroSec = Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function getIntroThreshold(duration) {
+    if (skipIntroSec > 0) return skipIntroSec;
+    return Number.isFinite(duration) && duration >= 20 ? 5 : 0;
+  }
+
+  function handleStorageChanged(changes, areaName) {
+    if (areaName !== 'local' || !changes || !changes.userSettings) return;
+    updateSkipIntroSec(changes.userSettings.newValue?.skipIntroSec);
+  }
+
+  try {
+    if (typeof chrome !== 'undefined' && chrome?.storage?.local && typeof chrome.storage.local.get === 'function') {
+      const maybePromise = chrome.storage.local.get('userSettings', (res) => {
+        if (res && typeof res === 'object') {
+          updateSkipIntroSec(res.userSettings?.skipIntroSec);
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise
+          .then((res) => {
+            if (res && typeof res === 'object') {
+              updateSkipIntroSec(res.userSettings?.skipIntroSec);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+    if (typeof chrome !== 'undefined' && chrome?.storage?.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+      chrome.storage.onChanged.addListener(handleStorageChanged);
+    }
+  } catch {
+    // Storage unavailable in restricted/test contexts
+  }
 
   const GENERIC_CONTENT_TITLES = new Set([
     'home', 'explore', 'search', 'notifications', 'messages', 'bookmarks',
@@ -87,38 +138,176 @@
       .trim();
   }
 
-  function getJsonLdVideoTitle() {
-    const scripts = document.querySelectorAll('script[type="application/ld+json"]');
-    const findName = (node) => {
-      if (!node || typeof node !== 'object') return '';
-      if (Array.isArray(node)) {
-        for (const item of node) {
-          const found = findName(item);
-          if (found) return found;
-        }
-        return '';
-      }
-      const types = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
-      if (types.some((t) => typeof t === 'string' && t.toLowerCase() === 'videoobject')) {
-        const name = normalizeText(node.name);
-        if (name && !isGenericContentTitle(name)) return name;
-      }
-      if (node['@graph']) {
-        return findName(node['@graph']);
-      }
-      return '';
-    };
+  function getSiteName() {
+    return normalizeText(document.querySelector('meta[property="og:site_name"]')?.getAttribute('content') || '');
+  }
 
+  function resolveHttpUrl(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed, location.href);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.href;
+      }
+    } catch {
+      // Ignore invalid URL
+    }
+    return null;
+  }
+
+  function extractThumbnailUrlFromValue(value) {
+    if (!value) return null;
+    if (typeof value === 'string') return resolveHttpUrl(value);
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        const found = extractThumbnailUrlFromValue(entry);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (typeof value === 'object' && typeof value.url === 'string') {
+      return resolveHttpUrl(value.url);
+    }
+    return null;
+  }
+
+  function isVideoObjectNode(node) {
+    if (!node || typeof node !== 'object') return false;
+    const types = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
+    return types.some((t) => typeof t === 'string' && t.toLowerCase() === 'videoobject');
+  }
+
+  function getJsonLdScriptsParsed() {
+    const parsedList = [];
+    const scripts = document.querySelectorAll('script[type="application/ld+json"]');
     for (const script of scripts) {
       try {
         const parsed = JSON.parse(script.textContent || '');
-        const found = findName(parsed);
-        if (found) return found;
+        if (parsed && typeof parsed === 'object') {
+          parsedList.push(parsed);
+        }
       } catch {
         // Ignore malformed JSON-LD blocks
       }
     }
+    return parsedList;
+  }
+
+  function getJsonLdVideoTitle() {
+    const parsedList = getJsonLdScriptsParsed();
+    const pickTitle = (raw) => {
+      const clean = normalizeText(raw);
+      return clean && !isGenericContentTitle(clean) ? clean : '';
+    };
+
+    const findVideoTitle = (node, depth = 0) => {
+      if (!node || typeof node !== 'object' || depth > 8) return '';
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const found = findVideoTitle(item, depth + 1);
+          if (found) return found;
+        }
+        return '';
+      }
+      if (isVideoObjectNode(node)) {
+        const name = pickTitle(node.name) || pickTitle(node.headline);
+        if (name) return name;
+      }
+      if (node.mainEntity && typeof node.mainEntity === 'object') {
+        const mainVideo = node.mainEntity.video;
+        if (mainVideo && typeof mainVideo === 'object') {
+          const found = pickTitle(mainVideo.name) || pickTitle(mainVideo.headline) || findVideoTitle(mainVideo, depth + 1);
+          if (found) return found;
+        }
+        const fromMain = findVideoTitle(node.mainEntity, depth + 1);
+        if (fromMain) return fromMain;
+      }
+      if (node.video) {
+        const fromVideo = findVideoTitle(node.video, depth + 1);
+        if (fromVideo) return fromVideo;
+      }
+      if (node['@graph']) {
+        const fromGraph = findVideoTitle(node['@graph'], depth + 1);
+        if (fromGraph) return fromGraph;
+      }
+      return '';
+    };
+
+    const findHeadlineFallback = (node, depth = 0) => {
+      if (!node || typeof node !== 'object' || depth > 8) return '';
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const found = findHeadlineFallback(item, depth + 1);
+          if (found) return found;
+        }
+        return '';
+      }
+      const headline = pickTitle(node.headline);
+      if (headline) return headline;
+      if (node.mainEntity) {
+        const found = findHeadlineFallback(node.mainEntity, depth + 1);
+        if (found) return found;
+      }
+      if (node['@graph']) {
+        const found = findHeadlineFallback(node['@graph'], depth + 1);
+        if (found) return found;
+      }
+      return '';
+    };
+
+    for (const parsed of parsedList) {
+      const found = findVideoTitle(parsed);
+      if (found) return found;
+    }
+    for (const parsed of parsedList) {
+      const found = findHeadlineFallback(parsed);
+      if (found) return found;
+    }
     return '';
+  }
+
+  function getJsonLdVideoThumbnail() {
+    const parsedList = getJsonLdScriptsParsed();
+    const findThumb = (node, depth = 0) => {
+      if (!node || typeof node !== 'object' || depth > 8) return null;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const found = findThumb(item, depth + 1);
+          if (found) return found;
+        }
+        return null;
+      }
+      if (isVideoObjectNode(node)) {
+        const found = extractThumbnailUrlFromValue(node.thumbnailUrl);
+        if (found) return found;
+      }
+      if (node.mainEntity && typeof node.mainEntity === 'object') {
+        const mainVideo = node.mainEntity.video;
+        if (mainVideo && typeof mainVideo === 'object') {
+          const fromMainVideo = extractThumbnailUrlFromValue(mainVideo.thumbnailUrl) || findThumb(mainVideo, depth + 1);
+          if (fromMainVideo) return fromMainVideo;
+        }
+        const fromMain = findThumb(node.mainEntity, depth + 1);
+        if (fromMain) return fromMain;
+      }
+      if (node.video) {
+        const fromVideo = findThumb(node.video, depth + 1);
+        if (fromVideo) return fromVideo;
+      }
+      if (node['@graph']) {
+        const fromGraph = findThumb(node['@graph'], depth + 1);
+        if (fromGraph) return fromGraph;
+      }
+      return null;
+    };
+
+    for (const parsed of parsedList) {
+      const found = findThumb(parsed);
+      if (found) return found;
+    }
+    return null;
   }
 
   function extractTitleForVideo(video) {
@@ -232,8 +421,14 @@
       if (val && !isGenericContentTitle(val)) return val;
     }
 
-    const enclosing = video.closest('article, figure, [role="article"]');
-    if (enclosing) {
+    const enclosing = video.closest('article, figure, [role="article"], .video-js, .jwplayer, .plyr, [class*="player"]');
+    if (enclosing && typeof enclosing.querySelector === 'function') {
+      for (const selector of PLAYER_TITLE_SELECTORS) {
+        const overlay = enclosing.querySelector(selector);
+        if (!overlay || overlay.style?.display === 'none') continue;
+        const overlayText = normalizeText(overlay.innerText || overlay.textContent || '');
+        if (overlayText && !isGenericContentTitle(overlayText)) return overlayText;
+      }
       const heading = enclosing.querySelector('h1, h2, figcaption, [itemprop="name"]');
       const headingText = normalizeText(heading?.innerText || heading?.textContent || '');
       if (headingText && !isGenericContentTitle(headingText)) return headingText;
@@ -242,43 +437,157 @@
     return '';
   }
 
-  function getSafePageTitle() {
-    const spaNavigated = location.href !== initialPageUrl;
+  function extractSignificantWords(raw) {
+    const normalized = normalizeText(raw).toLowerCase();
+    if (!normalized) return new Set();
+    const cleaned = normalized
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const words = new Set();
+    for (const token of cleaned.split(' ')) {
+      if (token.length >= 3 && !TITLE_STOP_WORDS.has(token)) {
+        words.add(token);
+      }
+    }
+    return words;
+  }
 
-    // 1. Live DOM heading (skip generic site header h1s)
-    for (const selector of ['ytd-watch-metadata h1', '#title h1', 'h1']) {
+  function stripSiteNameForCompare(text, siteName) {
+    let out = normalizeText(text);
+    if (!out || !siteName) return out;
+    const escaped = siteName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`\\s+[|\\-\\u2013\\u2014\\u00b7•/]\\s*${escaped}$`, 'i');
+    return out.replace(re, '').trim();
+  }
+
+  function countTitleWordOverlap(candidate, docTitle, siteName = '') {
+    const candBase = stripSiteNameForCompare(candidate, siteName);
+    const docBase = stripSiteNameForCompare(docTitle, siteName);
+    const candWords = extractSignificantWords(candBase);
+    const docWords = extractSignificantWords(docBase);
+    let overlap = 0;
+    for (const w of candWords) {
+      if (docWords.has(w)) overlap += 1;
+    }
+    return overlap;
+  }
+
+  function hasTitleOverlap(candidate, docTitle, siteName = '') {
+    const normCand = stripSiteNameForCompare(candidate, siteName).toLowerCase();
+    const normDoc = stripSiteNameForCompare(docTitle, siteName).toLowerCase();
+    if (!normCand || !normDoc) return false;
+    if (normCand === normDoc) return true;
+    return countTitleWordOverlap(normCand, normDoc, '') >= 2;
+  }
+
+  function isSkippedHeading(node) {
+    if (!node) return true;
+    if (typeof node.closest === 'function') {
+      const ignored = node.closest(
+        'header, nav, aside, footer, [role="banner"], [role="navigation"], [aria-hidden="true"]'
+      );
+      if (ignored) return true;
+    }
+    if (node.style?.display === 'none') return true;
+    if (node.getAttribute?.('aria-hidden') === 'true') return true;
+    if (typeof node.hasAttribute === 'function' && node.hasAttribute('hidden')) return true;
+    return false;
+  }
+
+  function isInsideActiveVideoContainer(node, activeVideo) {
+    if (!node || !activeVideo || typeof activeVideo.closest !== 'function') return false;
+    const container = activeVideo.closest(
+      'ytd-watch-metadata, #primary, article, figure, [role="article"], main, [role="main"], section, [class*="player"], [class*="video"], [id*="player"], [id*="video"]'
+    );
+    if (!container || container === document.body || container === document.documentElement) {
+      return false;
+    }
+    return typeof container.contains === 'function' && container.contains(node);
+  }
+
+  function getBestHeadingTitle(docTitle, activeVideo, siteName = '') {
+    const seenNodes = new Set();
+    let bestText = '';
+    let bestScore = -1;
+
+    const selectors = ['ytd-watch-metadata h1', '#title h1', 'h1'];
+    for (let sIdx = 0; sIdx < selectors.length; sIdx++) {
+      const selector = selectors[sIdx];
       const nodes = document.querySelectorAll(selector);
       for (const node of nodes) {
+        if (!node || seenNodes.has(node)) continue;
+        seenNodes.add(node);
+        if (isSkippedHeading(node)) continue;
         const text = normalizeText(node?.innerText || node?.textContent || '');
-        if (text && !isGenericContentTitle(text)) {
-          return text;
+        if (!text || isGenericContentTitle(text)) continue;
+
+        let score = sIdx < 2 ? 10 : 0;
+        if (isInsideActiveVideoContainer(node, activeVideo)) {
+          score += 50;
+        }
+        const overlap = countTitleWordOverlap(text, docTitle, siteName);
+        if (overlap > 0) {
+          score += Math.min(30, overlap * 10);
+        }
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestText = text;
         }
       }
     }
 
-    // 2. JSON-LD VideoObject.name (only before SPA navigation so stale metadata never wins)
-    if (!spaNavigated) {
-      const ldTitle = getJsonLdVideoTitle();
-      if (ldTitle) return ldTitle;
+    return bestText;
+  }
+
+  function getSafePageTitle(activeVideo = null) {
+    const spaNavigated = location.href !== initialPageUrl;
+    const docTitle = normalizeText(document.title || '');
+    const siteName = getSiteName();
+
+    // 1. Live DOM heading (skip chrome/hidden h1s, score container & document.title overlap)
+    const resolvedActiveVideo = activeVideo || pickActiveVideo(collectVideosRecursive(document));
+    const headingTitle = getBestHeadingTitle(docTitle, resolvedActiveVideo, siteName);
+    if (headingTitle) return headingTitle;
+
+    // 2. Player title overlays
+    for (const selector of PLAYER_TITLE_SELECTORS) {
+      const node = document.querySelector(selector);
+      if (!node || node.style?.display === 'none' || node.getAttribute?.('aria-hidden') === 'true') {
+        continue;
+      }
+      const overlayTitle = normalizeText(node?.innerText || node?.textContent || '');
+      if (overlayTitle && !isGenericContentTitle(overlayTitle)) {
+        return overlayTitle;
+      }
     }
 
-    // 3. Live document.title
-    const docTitle = normalizeText(document.title || '');
+    // 3. JSON-LD VideoObject / headline / mainEntity.video.name
+    // After SPA navigation, still allow when >= 2 significant words or full normalized text overlap document.title
+    const ldTitle = getJsonLdVideoTitle();
+    if (ldTitle && (!spaNavigated || hasTitleOverlap(ldTitle, docTitle, siteName))) {
+      return ldTitle;
+    }
+
+    // 4. Live document.title
     if (docTitle && !isGenericContentTitle(docTitle)) {
       return docTitle;
     }
 
-    // 4. og:title / twitter:title ONLY before SPA navigation
-    if (!spaNavigated) {
-      for (const selector of ['meta[property="og:title"]', 'meta[name="twitter:title"]']) {
-        const metaTitle = normalizeText(document.querySelector(selector)?.getAttribute('content') || '');
-        if (metaTitle && !isGenericContentTitle(metaTitle)) {
-          return metaTitle;
-        }
+    // 5. og:title / twitter:title / meta[name="title"]
+    for (const selector of ['meta[property="og:title"]', 'meta[name="twitter:title"]', 'meta[name="title"]']) {
+      const metaTitle = normalizeText(document.querySelector(selector)?.getAttribute('content') || '');
+      if (
+        metaTitle &&
+        !isGenericContentTitle(metaTitle) &&
+        (!spaNavigated || hasTitleOverlap(metaTitle, docTitle, siteName))
+      ) {
+        return metaTitle;
       }
     }
 
-    // 5. Cross-frame top document title
+    // 6. Cross-frame top document title
     try {
       if (window.top && window.top !== window && window.top.document?.title) {
         const topTitle = normalizeText(window.top.document.title);
@@ -294,7 +603,13 @@
   }
 
   function getPageThumbnail() {
+    // 1. JSON-LD VideoObject.thumbnailUrl
+    const jsonLdThumb = getJsonLdVideoThumbnail();
+    if (jsonLdThumb) return jsonLdThumb;
+
+    // 2. Microdata thumbnailUrl, then OpenGraph / Twitter / image_src
     const candidates = [
+      ['meta[itemprop="thumbnailUrl"]', 'content'],
       ['meta[property="og:image:secure_url"]', 'content'],
       ['meta[property="og:image"]', 'content'],
       ['meta[name="twitter:image"]', 'content'],
@@ -304,18 +619,57 @@
 
     for (const [selector, attr] of candidates) {
       const raw = document.querySelector(selector)?.getAttribute(attr)?.trim();
-      if (!raw) continue;
-      try {
-        const parsed = new URL(raw, location.href);
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          return parsed.href;
-        }
-      } catch {
-        // Ignore invalid thumbnail URLs
-      }
+      const resolved = resolveHttpUrl(raw);
+      if (resolved) return resolved;
     }
 
     return null;
+  }
+
+  function isBlankOrFlatCanvas(ctx, width, height) {
+    if (typeof ctx.getImageData !== 'function' || width <= 0 || height <= 0) {
+      return false;
+    }
+    try {
+      const imageData = ctx.getImageData(0, 0, width, height);
+      const data = imageData?.data;
+      if (!data || data.length < 4) return false;
+      const cols = Math.min(8, width);
+      const rows = Math.min(8, height);
+      const lumas = [];
+      let sum = 0;
+
+      for (let r = 0; r < rows; r++) {
+        const y = rows === 1 ? 0 : Math.min(height - 1, Math.floor(((r + 0.5) * height) / rows));
+        for (let c = 0; c < cols; c++) {
+          const x = cols === 1 ? 0 : Math.min(width - 1, Math.floor(((c + 0.5) * width) / cols));
+          const idx = (y * width + x) * 4;
+          const alpha = data[idx + 3];
+          if (alpha === 0) {
+            lumas.push(0);
+            continue;
+          }
+          const luma = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+          lumas.push(luma);
+          sum += luma;
+        }
+      }
+
+      if (lumas.length === 0) return false;
+      const avgLuma = sum / lumas.length;
+      if (avgLuma < 12 || avgLuma > 245) return true;
+
+      let varianceSum = 0;
+      for (let i = 0; i < lumas.length; i++) {
+        const diff = lumas[i] - avgLuma;
+        varianceSum += diff * diff;
+      }
+      const stdDev = Math.sqrt(varianceSum / lumas.length);
+      return stdDev < 10;
+    } catch {
+      // Missing or tainted getImageData: skip pixel check safely
+      return false;
+    }
   }
 
   function captureVideoFrame(video) {
@@ -334,11 +688,27 @@
       if (!ctx) return null;
 
       ctx.drawImage(video, 0, 0, width, height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
-      if (!dataUrl || dataUrl.length > MAX_FRAME_DATA_URL_LENGTH) {
+      if (isBlankOrFlatCanvas(ctx, width, height)) {
         return null;
       }
-      return dataUrl;
+
+      const attempts = [
+        ['image/webp', 0.78, true],
+        ['image/webp', 0.6, true],
+        ['image/jpeg', 0.7, false]
+      ];
+      for (const [mime, quality, requireWebp] of attempts) {
+        let dataUrl = '';
+        try {
+          dataUrl = canvas.toDataURL(mime, quality);
+        } catch {
+          continue;
+        }
+        if (!dataUrl || dataUrl.length > MAX_FRAME_DATA_URL_LENGTH) continue;
+        if (requireWebp && !/^data:image\/webp\b/i.test(dataUrl)) continue;
+        return dataUrl;
+      }
+      return null;
     } catch {
       // Cross-origin tainted canvas or unsupported codec: ignore silently
       return null;
@@ -495,6 +865,11 @@
       const isPlaying = !video.paused && !video.ended && video.readyState > 2;
       const poster = video.poster || null;
       const frameThumbnail = captureVideoFrame(video);
+      const introThreshold = getIntroThreshold(duration);
+      const frameTimeSec = Number.isFinite(video.currentTime) && video.currentTime >= 0
+        ? Math.round(video.currentTime * 10) / 10
+        : 0;
+      const isIntroFrame = Boolean(frameThumbnail && introThreshold > 0 && frameTimeSec < introThreshold);
       const videoTitle = extractTitleForVideo(video);
       const subtitleTracks = extractSubtitleTracks(video);
 
@@ -506,6 +881,8 @@
           isPlaying,
           poster,
           frameThumbnail,
+          frameTimeSec,
+          isIntroFrame,
           ...(videoTitle ? { title: videoTitle } : {}),
           ...(subtitleTracks.length > 0 ? { subtitleTracks } : {})
         };
@@ -538,6 +915,8 @@
           isPlaying,
           poster,
           frameThumbnail,
+          frameTimeSec,
+          isIntroFrame,
           ...(videoTitle ? { title: videoTitle } : {}),
           subtitleTracks
         });
@@ -545,7 +924,8 @@
     }
 
     return {
-      pageTitle: getSafePageTitle(),
+      pageTitle: getSafePageTitle(activeVideo),
+      siteName: getSiteName(),
       pageThumbnail: getPageThumbnail(),
       pageUrl: location.href,
       hasBlobVideo,
@@ -617,6 +997,7 @@
           kind,
           mimeType,
           pageTitle: getSafePageTitle(),
+          siteName: getSiteName(),
           activeTitle: getQuickActiveTitle(),
           referer: location.href
         }
@@ -649,6 +1030,7 @@
         payload: {
           stream,
           pageTitle: getSafePageTitle(),
+          siteName: getSiteName(),
           activeTitle: getQuickActiveTitle()
         }
       });
@@ -799,6 +1181,13 @@
     }
     pendingExports.clear();
     try {
+      if (typeof chrome !== 'undefined' && chrome?.storage?.onChanged && typeof chrome.storage.onChanged.removeListener === 'function') {
+        chrome.storage.onChanged.removeListener(handleStorageChanged);
+      }
+    } catch {
+      // Ignore invalidated runtime errors
+    }
+    try {
       chrome.runtime.onMessage.removeListener(handleMessage);
     } catch {
       // Ignore invalidated runtime errors
@@ -807,12 +1196,26 @@
 
   window.__freeVideoDownloaderCleanup = cleanup;
 
+  function handleTimeUpdate(event) {
+    const video = event?.target;
+    if (!video || video.tagName !== 'VIDEO') return;
+    if (introRefreshedVideos && introRefreshedVideos.has(video)) return;
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+    const introThreshold = getIntroThreshold(duration);
+    if (introThreshold <= 0) return;
+    if (Number.isFinite(video.currentTime) && video.currentTime >= introThreshold) {
+      if (introRefreshedVideos) introRefreshedVideos.add(video);
+      notifyBackground();
+    }
+  }
+
   const listenerOptions = { capture: true, signal: listenerController.signal };
   document.addEventListener('play', notifyBackground, listenerOptions);
   document.addEventListener('playing', notifyBackground, listenerOptions);
   document.addEventListener('loadedmetadata', notifyBackground, listenerOptions);
   document.addEventListener('loadeddata', notifyBackground, listenerOptions);
   document.addEventListener('seeked', notifyBackground, listenerOptions);
+  document.addEventListener('timeupdate', handleTimeUpdate, listenerOptions);
   window.addEventListener('popstate', notifyBackground, { signal: listenerController.signal });
   window.addEventListener('message', handlePageHookMessage, { signal: listenerController.signal });
 

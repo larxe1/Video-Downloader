@@ -6,7 +6,8 @@ export const defaults = {
   subfolder: 'FreeVideoDownloader', saveAs: false, autoReload: true,
   maxConcurrent: 2, maxHeight: 0, audioLanguage: '', outputFormat: 'mp4',
   subtitleLanguage: '', subtitleMode: 'off',
-  skipIntroSec: 0, skipIntroMode: 'fast', skipIntroDomains: []
+  skipIntroSec: 0, skipIntroMode: 'fast', skipIntroDomains: [],
+  codecPreference: 'auto', encodeQuality: 'balanced'
 };
 
 function language(value) {
@@ -79,13 +80,15 @@ export function normalizeSettings(input) {
     hiddenDomains:hosts, hideAds:s.hideAds === true,
     subfolder, saveAs: Boolean(s.saveAs), autoReload: s.autoReload !== false,
     maxConcurrent: [1, 2, 3, 4].includes(s.maxConcurrent) ? s.maxConcurrent : 2,
-    maxHeight: [720, 1080, 2160].includes(s.maxHeight) ? s.maxHeight : 0,
+    maxHeight: [480, 720, 1080, 1440, 2160].includes(s.maxHeight) ? s.maxHeight : 0,
     outputFormat: s.outputFormat === 'mkv' ? 'mkv' : 'mp4',
     audioLanguage: language(s.audioLanguage), subtitleLanguage: language(s.subtitleLanguage),
     subtitleMode: ['sidecar', 'embed'].includes(s.subtitleMode) ? s.subtitleMode : 'off',
     skipIntroSec,
-    skipIntroMode: ['fast', 'precise'].includes(s.skipIntroMode) ? s.skipIntroMode : 'fast',
-    skipIntroDomains
+    skipIntroMode: ['fast', 'smart', 'precise'].includes(s.skipIntroMode) ? s.skipIntroMode : 'fast',
+    skipIntroDomains,
+    codecPreference: ['auto', 'compat', 'modern'].includes(s.codecPreference) ? s.codecPreference : 'auto',
+    encodeQuality: ['balanced', 'high'].includes(s.encodeQuality) ? s.encodeQuality : 'balanced'
   };
 }
 
@@ -108,11 +111,96 @@ function primary(tag) {
   const code = tag.split('-')[0];
   return aliases[code] || code;
 }
+function normLang(track) {
+  return String(track?.language || track?.lang || '').toLowerCase().replace(/_/g, '-');
+}
 function byLanguage(tracks, preference) {
   if (!preference) return null;
-  const name = t => String(t.language || t.lang || '').toLowerCase().replace(/_/g, '-');
-  return tracks.find(t => name(t) === preference) ||
-    tracks.find(t => primary(name(t)) === primary(preference));
+  return tracks.find(t => normLang(t) === preference) ||
+    tracks.find(t => primary(normLang(t)) === primary(preference));
+}
+function filterByLanguage(tracks, preference) {
+  if (!preference) return [];
+  const exact = tracks.filter(t => normLang(t) === preference);
+  if (exact.length) return exact;
+  return tracks.filter(t => primary(normLang(t)) === primary(preference));
+}
+
+const AUTO_CODEC_WEIGHT = { AV1: 1.35, HEVC: 1.35, VP9: 1.2, 'H.264': 1.0 };
+const MODERN_CODEC_RANK = { AV1: 4, HEVC: 3, VP9: 2, 'H.264': 1 };
+
+function inferCodecFamily(track) {
+  if (track?.codecFamily) return track.codecFamily;
+  const raw = String(track?.codecs || '');
+  if (!raw) return '';
+  for (const part of raw.split(',')) {
+    const token = part.trim().toLowerCase();
+    if (/^av01(?:\.|$)/.test(token)) return 'AV1';
+    if (/^(?:hvc1|hev1|hevc|h265)(?:\.|$)/.test(token)) return 'HEVC';
+    if (/^vp0?9(?:\.|$)/.test(token)) return 'VP9';
+    if (/^(?:avc1|avc3|h264)(?:\.|$)/.test(token)) return 'H.264';
+  }
+  return '';
+}
+
+function rankVideos(tracks, codecPreference = 'auto') {
+  const pref = ['auto', 'compat', 'modern'].includes(codecPreference) ? codecPreference : 'auto';
+  return tracks
+    .map((track, idx) => {
+      const height = Number.isFinite(Number(track?.height)) && Number(track.height) > 0 ? Number(track.height) : 0;
+      const frameRate = Number.isFinite(Number(track?.frameRate)) && Number(track.frameRate) > 0 ? Number(track.frameRate) : 0;
+      const bandwidth = Number.isFinite(Number(track?.bandwidth)) && Number(track.bandwidth) > 0 ? Number(track.bandwidth) : 0;
+      const family = inferCodecFamily(track);
+      return { track, idx, height, frameRate, bandwidth, family };
+    })
+    .sort((a, b) => {
+      if (b.height !== a.height) return b.height - a.height;
+      if (pref === 'compat') {
+        const compatDiff = (b.family === 'H.264' ? 1 : 0) - (a.family === 'H.264' ? 1 : 0);
+        if (compatDiff !== 0) return compatDiff;
+        if (b.frameRate !== a.frameRate) return b.frameRate - a.frameRate;
+        if (b.bandwidth !== a.bandwidth) return b.bandwidth - a.bandwidth;
+        return a.idx - b.idx;
+      }
+      if (pref === 'modern') {
+        const modDiff = (MODERN_CODEC_RANK[b.family] || 0) - (MODERN_CODEC_RANK[a.family] || 0);
+        if (modDiff !== 0) return modDiff;
+        if (b.frameRate !== a.frameRate) return b.frameRate - a.frameRate;
+        if (b.bandwidth !== a.bandwidth) return b.bandwidth - a.bandwidth;
+        return a.idx - b.idx;
+      }
+      // 'auto': height -> high-FPS bonus (>= 48) -> codec-weighted effective bitrate
+      const highFpsDiff = (b.frameRate >= 48 ? 1 : 0) - (a.frameRate >= 48 ? 1 : 0);
+      if (highFpsDiff !== 0) return highFpsDiff;
+      const effB = b.bandwidth * (AUTO_CODEC_WEIGHT[b.family] || 1.0);
+      const effA = a.bandwidth * (AUTO_CODEC_WEIGHT[a.family] || 1.0);
+      if (effB !== effA) return effB - effA;
+      if (b.frameRate !== a.frameRate) return b.frameRate - a.frameRate;
+      if (b.bandwidth !== a.bandwidth) return b.bandwidth - a.bandwidth;
+      return a.idx - b.idx;
+    })
+    .map(entry => entry.track);
+}
+
+function pickBestAudio(tracks, preferredUri = null) {
+  if (!tracks.length) return null;
+  return tracks
+    .map((track, idx) => {
+      const channels = Number.isFinite(Number(track?.channels)) && Number(track.channels) > 0 ? Number(track.channels) : 0;
+      const bandwidth = Number.isFinite(Number(track?.bandwidth)) && Number(track.bandwidth) > 0 ? Number(track.bandwidth) : 0;
+      return { track, idx, channels, bandwidth };
+    })
+    .sort((a, b) => {
+      if (b.channels !== a.channels) return b.channels - a.channels;
+      if (b.bandwidth !== a.bandwidth) return b.bandwidth - a.bandwidth;
+      const defDiff = (b.track.isDefault ? 1 : 0) - (a.track.isDefault ? 1 : 0);
+      if (defDiff !== 0) return defDiff;
+      if (preferredUri) {
+        const uriDiff = (b.track.uri === preferredUri ? 1 : 0) - (a.track.uri === preferredUri ? 1 : 0);
+        if (uriDiff !== 0) return uriDiff;
+      }
+      return a.idx - b.idx;
+    })[0].track;
 }
 
 // Both manifest parsers return descending quality/bitrate. Manual picks
@@ -123,16 +211,24 @@ export function planTracks(kind, parsed, request, settings) {
   const hls = kind === 'hls';
   const videos = (hls ? parsed.variants : parsed.videoTracks) || [];
   const explicit = hls ? request.variantUrl : request.videoTrackId;
-  let video = videos[0];
+  let video;
   if (explicit != null) {
     video = videos.find(v => (hls ? v.url : v.id) === explicit);
     if (!video) throw new Error('The selected video changed. Rescan and choose again.');
-  } else if (videos.length && settings.maxHeight) {
-    const available = videos.filter(v => v.height > 0);
-    if (available.length) {
-      video = available.find(v => v.height <= settings.maxHeight);
-      if (!video) throw new Error('No quality fits your resolution limit. Choose a quality manually.');
-    } else warnings.push('Resolution unknown. Using the default stream.');
+  } else if (videos.length) {
+    if (settings.maxHeight) {
+      const available = videos.filter(v => v.height > 0);
+      if (available.length) {
+        const fitting = available.filter(v => v.height <= settings.maxHeight);
+        if (!fitting.length) throw new Error('No quality fits your resolution limit. Choose a quality manually.');
+        video = rankVideos(fitting, settings.codecPreference)[0];
+      } else {
+        warnings.push('Resolution unknown. Using the default stream.');
+        video = rankVideos(videos, settings.codecPreference)[0];
+      }
+    } else {
+      video = rankVideos(videos, settings.codecPreference)[0];
+    }
   }
   const allAudio = parsed.audioTracks || [];
   const audios = hls ? allAudio.filter(a => video?.audioGroupId
@@ -143,10 +239,21 @@ export function planTracks(kind, parsed, request, settings) {
     audio = audios.find(a => String(hls ? allAudio.indexOf(a) : a.id) === String(request.audioTrackId));
     if (!audio) throw new Error('The selected audio no longer matches this quality. Choose it again.');
   } else {
-    audio = byLanguage(audios, settings.audioLanguage);
-    if (!audio && settings.audioLanguage && audios.length) warnings.push('Preferred audio unavailable. Using the default track.');
+    const langMatches = filterByLanguage(audios, settings.audioLanguage);
+    if (langMatches.length) {
+      audio = pickBestAudio(langMatches, hls ? video?.audioUri : null);
+    } else if (settings.audioLanguage && audios.length) {
+      warnings.push('Preferred audio unavailable. Using the default track.');
+    }
   }
-  audio ||= hls ? audios.find(a=>a.uri === video?.audioUri) : audios[0];
+  if (!audio && audios.length) {
+    const defaultTrack = audios.find(a => a.isDefault) || (hls ? audios.find(a => a.uri === video?.audioUri) : null);
+    const defaultLang = defaultTrack ? normLang(defaultTrack) : '';
+    const defaultPool = defaultLang
+      ? audios.filter(a => primary(normLang(a)) === primary(defaultLang))
+      : audios;
+    audio = pickBestAudio(defaultPool.length ? defaultPool : audios, hls ? video?.audioUri : null);
+  }
   const mode = request.subtitleMode ?? settings.subtitleMode;
   const captions = (parsed.subtitleTracks || []).filter(t => !hls ||
     (t.groupId || '') === (video?.subtitleGroupId || ''));
@@ -158,10 +265,12 @@ export function planTracks(kind, parsed, request, settings) {
       : captions.find(t => t.isDefault) || captions[0];
     if (!subtitle) warnings.push('Requested subtitles unavailable. Saving video only.');
   }
+  const detailLabel = video?.detailLabel || request.detailLabel;
   return {
     url: hls && video ? video.url : request.url,
     language: audio?.language || audio?.lang || '',
     videoTrackId: video?.id, qualityLabel: video?.qualityLabel || request.qualityLabel,
+    ...(detailLabel ? { detailLabel } : {}),
     audioUrl: audio?.uri || video?.audioUri || (!video ? request.audioUrl : null),
     audioTrackId: audio?.id || (!hls ? audios[0]?.id : undefined),
     subtitle, mode, warnings

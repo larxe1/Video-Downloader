@@ -60,6 +60,8 @@ const elements = {
   emptyDesc: document.getElementById('empty-desc'),
   optMaxConcurrent: document.getElementById('opt-max-concurrent'),
   optMaxHeight: document.getElementById('opt-max-height'),
+  optCodecPreference: document.getElementById('opt-codec-preference'),
+  optEncodeQuality: document.getElementById('opt-encode-quality'),
   optOutputFormat: document.getElementById('opt-output-format'),
   optAudioLang: document.getElementById('opt-audio-lang'),
   optSubtitleMode: document.getElementById('opt-subtitle-mode'),
@@ -90,6 +92,8 @@ const elements = {
 const DEFAULT_SETTINGS = {
   maxConcurrent: 2,
   maxHeight: 0,
+  codecPreference: 'auto',
+  encodeQuality: 'balanced',
   outputFormat: 'mp4',
   audioLanguage: '',
   subtitleMode: 'off',
@@ -103,10 +107,12 @@ const DEFAULT_SETTINGS = {
   ...DEFAULT_LIBRARY_SETTINGS
 };
 
-const VALID_MAX_HEIGHTS = new Set([0, 720, 1080, 2160]);
+const VALID_MAX_HEIGHTS = new Set([0, 480, 720, 1080, 1440, 2160]);
+const VALID_CODEC_PREFERENCES = new Set(['auto', 'compat', 'modern']);
+const VALID_ENCODE_QUALITIES = new Set(['balanced', 'high']);
 const VALID_OUTPUT_FORMATS = new Set(['mp4', 'mkv']);
 const VALID_SUBTITLE_MODES = new Set(['off', 'sidecar', 'embed']);
-const VALID_SKIP_INTRO_MODES = new Set(['fast', 'precise']);
+const VALID_SKIP_INTRO_MODES = new Set(['fast', 'smart', 'precise']);
 const MAX_SKIP_INTRO_SEC = 3600;
 const MAX_SKIP_INTRO_DOMAINS = 100;
 const BCP47_REGEX = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
@@ -132,6 +138,7 @@ const inspectedDashCache = new Map();
 const pendingJobActions = new Map();
 const videoUiState = new Map();
 const videoCardEntries = new Map();
+const customTitles = new Map();
 const jobElements = new Map();
 const selectedBatchKeys = new Set();
 let renderedBatchEntries = [];
@@ -237,6 +244,16 @@ function normalizeMaxHeight(value) {
   return VALID_MAX_HEIGHTS.has(num) ? num : DEFAULT_SETTINGS.maxHeight;
 }
 
+function normalizeCodecPreference(value) {
+  const str = String(value || '').toLowerCase();
+  return VALID_CODEC_PREFERENCES.has(str) ? str : DEFAULT_SETTINGS.codecPreference;
+}
+
+function normalizeEncodeQuality(value) {
+  const str = String(value || '').toLowerCase();
+  return VALID_ENCODE_QUALITIES.has(str) ? str : DEFAULT_SETTINGS.encodeQuality;
+}
+
 function normalizeOutputFormat(value) {
   const str = String(value || '').toLowerCase();
   return VALID_OUTPUT_FORMATS.has(str) ? str : DEFAULT_SETTINGS.outputFormat;
@@ -271,6 +288,8 @@ function normalizeSettings(raw = {}) {
   return {
     maxConcurrent: normalizeMaxConcurrent(raw.maxConcurrent),
     maxHeight: normalizeMaxHeight(raw.maxHeight),
+    codecPreference: normalizeCodecPreference(raw.codecPreference),
+    encodeQuality: normalizeEncodeQuality(raw.encodeQuality),
     outputFormat: normalizeOutputFormat(raw.outputFormat),
     audioLanguage: typeof raw.audioLanguage === 'string' ? raw.audioLanguage.trim() : '',
     subtitleMode: normalizeSubtitleMode(raw.subtitleMode),
@@ -456,11 +475,35 @@ function getMatchingSubtitleOptions(subtitleTracks, targetGroupId = '') {
   return options;
 }
 
+function withCustomFilenameOverride(payload, itemKey) {
+  const customTitle = itemKey ? customTitles.get(itemKey) : '';
+  if (customTitle && !payload.filenameOverride) {
+    payload.filenameOverride = customTitle;
+  }
+  return payload;
+}
+
+function getEffectiveCardTitle(item, fallbackTitle) {
+  const itemKey = getVideoItemKey(item);
+  return customTitles.get(itemKey) || videoCardEntries.get(itemKey)?.displayTitle || fallbackTitle;
+}
+
+function formatAudioChannelsLabel(channels) {
+  const num = Number(channels);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  if (num >= 8) return '7.1';
+  if (num >= 6) return '5.1';
+  return '';
+}
+
 function formatHlsAudioLabel(track, index) {
   const parts = [];
   const name = (track?.name || '').trim() || `Audio ${index + 1}`;
   const lang = (track?.language || '').trim();
   parts.push(lang && !name.toLowerCase().includes(lang.toLowerCase()) ? `${name} (${lang})` : name);
+  const channelsLabel = formatAudioChannelsLabel(track?.channels);
+  if (channelsLabel) parts.push(channelsLabel);
+  if (track?.bandwidth > 0) parts.push(`${Math.round(track.bandwidth / 1000)} kbps`);
   if (track?.isDefault) parts.push('Default');
   return parts.join(' · ');
 }
@@ -469,6 +512,8 @@ function formatDashAudioLabel(track, index) {
   const parts = [];
   const lang = (track?.lang || '').trim();
   parts.push(lang || `Audio ${index + 1}`);
+  const channelsLabel = formatAudioChannelsLabel(track?.channels);
+  if (channelsLabel) parts.push(channelsLabel);
   if (track?.bandwidth > 0) {
     parts.push(`${Math.round(track.bandwidth / 1000)} kbps`);
   }
@@ -488,7 +533,7 @@ function formatVariantOptionLabel(variant, totalDuration) {
   const est = formatBytes(
     variant.estimatedSizeBytes || estimateHlsBytes(variant.bandwidth, totalDuration)
   );
-  const label = variant.qualityLabel || (variant.height ? `${variant.height}p` : 'Video');
+  const label = variant.detailLabel || variant.qualityLabel || (variant.height ? `${variant.height}p` : 'Video');
   return est ? `${label} (~${est})` : label;
 }
 
@@ -709,13 +754,19 @@ function isSafeThumbnailUrl(rawUrl) {
 }
 
 function getThumbnailCandidates(item, tabMeta) {
-  const rawCandidates = [
-    item?.poster,
-    item?.frameThumbnail,
-    tabMeta?.activeMeta?.poster,
-    tabMeta?.activeMeta?.frameThumbnail,
-    tabMeta?.pageThumbnail
-  ];
+  const primary = [item?.poster];
+  const deferred = [];
+  if (item?.frameThumbnail) {
+    if (item?.isIntroFrame) deferred.push(item.frameThumbnail);
+    else primary.push(item.frameThumbnail);
+  }
+  primary.push(tabMeta?.activeMeta?.poster);
+  if (tabMeta?.activeMeta?.frameThumbnail) {
+    if (tabMeta?.activeMeta?.isIntroFrame) deferred.push(tabMeta.activeMeta.frameThumbnail);
+    else primary.push(tabMeta.activeMeta.frameThumbnail);
+  }
+  primary.push(tabMeta?.pageThumbnail);
+  const rawCandidates = [...primary, ...deferred];
   const seen = new Set();
   const result = [];
   for (const raw of rawCandidates) {
@@ -1249,19 +1300,21 @@ function renderDirectSubtitlesBox(container, item, title) {
     downloadBtn.disabled = true;
     setStatus('Starting download…');
     try {
-      const payload = {
+      const itemKey = getVideoItemKey(item);
+      const effectiveTitle = getEffectiveCardTitle(item, title);
+      const payload = withCustomFilenameOverride({
         type: 'START_DIRECT_DOWNLOAD',
         url: item.url,
-        title,
+        title: effectiveTitle,
         ext: item.ext || 'mp4',
         tabId: currentTab?.id
-      };
+      }, itemKey);
       appendSubtitlePayload(payload, uiState, subControls.getOptions(), { allowEmbed: false });
       const res = await startDownload(payload);
       if (!res?.ok) {
         setStatus(res?.error || 'Download failed.');
       } else {
-        const feedback = formatStartFeedback(res, title);
+        const feedback = formatStartFeedback(res, effectiveTitle);
         downloadBtn.textContent = feedback.buttonText;
         setStatus(feedback.statusText);
         setTimeout(() => {
@@ -1336,14 +1389,16 @@ function renderHlsVariantsBox(container, item, title, parsed) {
           btn.disabled = true;
           setStatus(`Starting ${variant.qualityLabel} stream download…`);
           try {
-            const res = await startDownload({
+            const itemKey = getVideoItemKey(item);
+            const effectiveTitle = getEffectiveCardTitle(item, title);
+            const res = await startDownload(withCustomFilenameOverride({
               type: 'START_HLS_DOWNLOAD',
               url: item.url,
               variantUrl: variant.url,
-              title,
+              title: effectiveTitle,
               qualityLabel: variant.qualityLabel,
               tabId: currentTab?.id
-            });
+            }, itemKey));
             if (!res?.ok) {
               setStatus(res?.error || 'Failed to start stream download.');
             } else {
@@ -1440,14 +1495,16 @@ function renderHlsVariantsBox(container, item, title, parsed) {
         downloadBtn.disabled = true;
         setStatus(`Starting ${label} stream download…`);
         try {
-          const payload = {
+          const itemKey = getVideoItemKey(item);
+          const effectiveTitle = getEffectiveCardTitle(item, title);
+          const payload = withCustomFilenameOverride({
             type: 'START_HLS_DOWNLOAD',
             url: item.url,
             variantUrl: chosen.url,
-            title,
+            title: effectiveTitle,
             qualityLabel: label,
             tabId: currentTab?.id
-          };
+          }, itemKey);
           if (
             uiState.selectedAudioTrackId &&
             currentAudioOptions.some((opt) => opt.value === uiState.selectedAudioTrackId)
@@ -1506,13 +1563,15 @@ function renderHlsVariantsBox(container, item, title, parsed) {
   singleBtn.addEventListener('click', async () => {
     singleBtn.disabled = true;
     try {
-      const payload = {
+      const itemKey = getVideoItemKey(item);
+      const effectiveTitle = getEffectiveCardTitle(item, title);
+      const payload = withCustomFilenameOverride({
         type: 'START_HLS_DOWNLOAD',
         url: item.url,
         audioUrl: item.audioUrl || null,
-        title,
+        title: effectiveTitle,
         tabId: currentTab?.id
-      };
+      }, itemKey);
       if (subControls) {
         appendSubtitlePayload(payload, uiState, subControls.getOptions());
       }
@@ -1520,7 +1579,7 @@ function renderHlsVariantsBox(container, item, title, parsed) {
       if (!res?.ok) {
         setStatus(res?.error || 'Failed to start stream download.');
       } else {
-        const feedback = formatStartFeedback(res, title);
+        const feedback = formatStartFeedback(res, effectiveTitle);
         setStatus(feedback.statusText);
       }
     } catch (err) {
@@ -1595,14 +1654,16 @@ function renderDashVariantsBox(container, item, title, parsed) {
         btn.disabled = true;
         setStatus(`Starting ${label} DASH download…`);
         try {
-          const res = await startDownload({
+          const itemKey = getVideoItemKey(item);
+          const effectiveTitle = getEffectiveCardTitle(item, title);
+          const res = await startDownload(withCustomFilenameOverride({
             type: 'START_DASH_DOWNLOAD',
             url: item.url,
             videoTrackId: String(track.id),
-            title,
+            title: effectiveTitle,
             qualityLabel: label,
             tabId: currentTab?.id
-          });
+          }, itemKey));
           if (!res?.ok) {
             setStatus(res?.error || 'Failed to start DASH download.');
           } else {
@@ -1691,14 +1752,16 @@ function renderDashVariantsBox(container, item, title, parsed) {
       downloadBtn.disabled = true;
       setStatus(`Starting ${label} DASH download…`);
       try {
-        const payload = {
+        const itemKey = getVideoItemKey(item);
+        const effectiveTitle = getEffectiveCardTitle(item, title);
+        const payload = withCustomFilenameOverride({
           type: 'START_DASH_DOWNLOAD',
           url: item.url,
           videoTrackId: String(chosen.id),
-          title,
+          title: effectiveTitle,
           qualityLabel: label,
           tabId: currentTab?.id
-        };
+        }, itemKey);
         if (
           uiState.selectedAudioTrackId &&
           audioOptions.some((opt) => opt.value === uiState.selectedAudioTrackId)
@@ -1743,6 +1806,8 @@ function getExportSnapshotSig(settings = latestSettings, companion = latestCompa
   return JSON.stringify({
     outputFormat: settings?.outputFormat || 'mp4',
     maxHeight: settings?.maxHeight || 0,
+    codecPreference: normalizeCodecPreference(settings?.codecPreference),
+    encodeQuality: normalizeEncodeQuality(settings?.encodeQuality),
     audioLanguage: settings?.audioLanguage || '',
     subtitleMode: settings?.subtitleMode || 'off',
     subtitleLanguage: settings?.subtitleLanguage || '',
@@ -1755,7 +1820,8 @@ function getExportSnapshotSig(settings = latestSettings, companion = latestCompa
     connected: Boolean(companion?.connected),
     supportsAudioExport: Boolean(companion?.supportsAudioExport),
     supportsTrim: Boolean(companion?.supportsTrim),
-    supportsOpenEndTrim: Boolean(companion?.supportsOpenEndTrim)
+    supportsOpenEndTrim: Boolean(companion?.supportsOpenEndTrim),
+    supportsSmartCut: Boolean(companion?.supportsSmartCut)
   });
 }
 
@@ -1935,13 +2001,45 @@ function getVideoMetaSignature(item, tabMeta, controlsSig, filterReasons = []) {
     item?.hasAudio ? '1' : '0',
     item?.poster || '',
     item?.frameThumbnail || '',
+    item?.frameTimeSec ?? '',
+    item?.isIntroFrame ? '1' : '0',
     tabMeta?.activeMeta?.poster || '',
     tabMeta?.activeMeta?.frameThumbnail || '',
+    tabMeta?.activeMeta?.frameTimeSec ?? '',
+    tabMeta?.activeMeta?.isIntroFrame ? '1' : '0',
     tabMeta?.pageThumbnail || ''
   ].join('\0');
 }
 
-function buildVideoTopElement(item, tabMeta, displayTitle, isDrmProtected, { filterReasons = [], checkbox = null } = {}) {
+function createRenamePencilSvg() {
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNs, 'svg');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '12');
+  svg.setAttribute('height', '12');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+
+  const path = document.createElementNS(svgNs, 'path');
+  path.setAttribute('d', 'M12 20h9');
+  const pencil = document.createElementNS(svgNs, 'path');
+  pencil.setAttribute('d', 'M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z');
+  svg.appendChild(path);
+  svg.appendChild(pencil);
+  return svg;
+}
+
+function buildVideoTopElement(
+  item,
+  tabMeta,
+  displayTitle,
+  isDrmProtected,
+  { filterReasons = [], checkbox = null, canRename = false, itemKey = '', onRenameCommit = null } = {}
+) {
   const top = document.createElement('div');
   top.className = 'media-top';
   if (checkbox) {
@@ -1955,10 +2053,76 @@ function buildVideoTopElement(item, tabMeta, displayTitle, isDrmProtected, { fil
   const info = document.createElement('div');
   info.className = 'media-info';
 
+  const titleRow = document.createElement('div');
+  titleRow.className = 'media-title-row';
+
   const titleEl = document.createElement('p');
   titleEl.className = 'media-title';
   titleEl.textContent = displayTitle;
-  info.appendChild(titleEl);
+  titleRow.appendChild(titleEl);
+
+  if (canRename && itemKey) {
+    const renameBtn = document.createElement('button');
+    renameBtn.type = 'button';
+    renameBtn.className = 'btn btn-ghost btn-icon media-rename-btn';
+    renameBtn.title = 'Rename video';
+    renameBtn.setAttribute('aria-label', 'Rename video');
+    renameBtn.appendChild(createRenamePencilSvg());
+
+    const startInlineRename = () => {
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'field-control media-title-input';
+      input.setAttribute('aria-label', 'Rename video title');
+      input.value = customTitles.get(itemKey) || titleEl.textContent || '';
+
+      let finished = false;
+      const restoreTitleRow = () => {
+        titleRow.replaceChildren(titleEl, renameBtn);
+      };
+      const commitRename = () => {
+        if (finished) return;
+        finished = true;
+        const trimmed = String(input.value ?? '').trim();
+        if (trimmed) {
+          customTitles.set(itemKey, trimmed);
+        } else {
+          customTitles.delete(itemKey);
+        }
+        restoreTitleRow();
+        if (typeof onRenameCommit === 'function') {
+          onRenameCommit(titleEl, trimmed);
+        }
+      };
+      const cancelRename = () => {
+        if (finished) return;
+        finished = true;
+        restoreTitleRow();
+      };
+
+      input.addEventListener('keydown', (event) => {
+        if (event?.key === 'Enter') {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          commitRename();
+        } else if (event?.key === 'Escape') {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          cancelRename();
+        }
+      });
+      input.addEventListener('blur', () => {
+        commitRename();
+      });
+
+      titleRow.replaceChildren(input);
+      if (typeof input.focus === 'function') input.focus();
+      if (typeof input.select === 'function') input.select();
+    };
+
+    renameBtn.addEventListener('click', startInlineRename);
+    titleRow.appendChild(renameBtn);
+  }
+
+  info.appendChild(titleRow);
 
   const metaRow = document.createElement('div');
   metaRow.className = 'media-meta';
@@ -2061,7 +2225,13 @@ function renderVideos(tabState) {
   }
 
   const resolveDisplayTitle = (item) => {
+    const itemKey = getVideoItemKey(item);
+    const customTitle = customTitles.get(itemKey);
+    if (customTitle) {
+      return customTitle;
+    }
     const pageUrl = currentTab?.url || '';
+    const siteName = tabMeta?.siteName || '';
     const candidates = [
       item.title,
       tabMeta.activeMeta?.title,
@@ -2070,7 +2240,7 @@ function renderVideos(tabState) {
       getNameFromUrl(item.url)
     ];
     for (const candidate of candidates) {
-      const cleaned = cleanVideoTitle(candidate, { pageUrl });
+      const cleaned = cleanVideoTitle(candidate, { pageUrl, siteName });
       if (cleaned && !isGenericTitle(cleaned)) {
         return cleaned;
       }
@@ -2146,11 +2316,41 @@ function renderVideos(tabState) {
     const controlsSig = getVideoControlsSignature(item, displayTitle);
     const metaSig = getVideoMetaSignature(item, tabMeta, controlsSig, reasons);
 
+    const handleInlineRenameCommit = (titleNode) => {
+      const currentEntry = videoCardEntries.get(itemKey);
+      if (!currentEntry) return;
+      const nextTitle = resolveDisplayTitle(currentEntry.item);
+      currentEntry.displayTitle = nextTitle;
+      if (titleNode) {
+        titleNode.textContent = nextTitle;
+      }
+      if (currentEntry.checkbox) {
+        currentEntry.checkbox.setAttribute('aria-label', `Select ${nextTitle} for batch download`);
+      }
+      const latestMeta = latestTabState?.meta || tabMeta;
+      currentEntry.controlsSig = getVideoControlsSignature(currentEntry.item, nextTitle);
+      currentEntry.metaSig = getVideoMetaSignature(
+        currentEntry.item,
+        latestMeta,
+        currentEntry.controlsSig,
+        currentEntry.filterReasons || []
+      );
+      for (const batchEntry of renderedBatchEntries) {
+        if (getVideoItemKey(batchEntry.item) === itemKey) {
+          batchEntry.title = nextTitle;
+        }
+      }
+      if (typeof currentEntry.onTitleChanged === 'function') {
+        currentEntry.onTitleChanged(nextTitle);
+      }
+    };
+
     let entry = videoCardEntries.get(itemKey);
     if (entry && entry.controlsSig === controlsSig) {
       entry.item = item;
       entry.displayTitle = displayTitle;
       entry.batchKey = batchKey;
+      entry.filterReasons = reasons;
       if (reasons.length > 0) {
         entry.li.classList.add('is-filtered');
       } else {
@@ -2162,7 +2362,10 @@ function renderVideos(tabState) {
       if (entry.metaSig !== metaSig) {
         const nextTop = buildVideoTopElement(item, tabMeta, displayTitle, isDrmProtected, {
           filterReasons: reasons,
-          checkbox: entry.checkbox
+          checkbox: entry.checkbox,
+          canRename: isEligible,
+          itemKey,
+          onRenameCommit: handleInlineRenameCommit
         });
         entry.li.insertBefore(nextTop, entry.top);
         entry.top.remove();
@@ -2207,7 +2410,10 @@ function renderVideos(tabState) {
 
     const top = buildVideoTopElement(item, tabMeta, displayTitle, isDrmProtected, {
       filterReasons: reasons,
-      checkbox
+      checkbox,
+      canRename: isEligible,
+      itemKey,
+      onRenameCommit: handleInlineRenameCommit
     });
     li.appendChild(top);
 
@@ -2260,7 +2466,8 @@ function renderVideos(tabState) {
         settings: { ...latestSettings },
         companion: { ...latestCompanion },
         startDownload,
-        setStatus
+        setStatus,
+        getDefaultFilenameOverride: () => customTitles.get(itemKey) || ''
       });
       if (panelEl) {
         exportPanelMount.appendChild(panelEl);
@@ -2274,6 +2481,13 @@ function renderVideos(tabState) {
       if (!uiState.exportOpen || exportBox.hidden) return;
       const nextSig = getExportSnapshotSig(latestSettings, latestCompanion);
       if (nextSig !== exportSnapSig && !exportDirty && !isFocusInsideContainer(exportBox)) {
+        mountExportPanel();
+      }
+    };
+
+    const onTitleChanged = () => {
+      if (!uiState.exportOpen || exportBox.hidden) return;
+      if (!exportDirty && !isFocusInsideContainer(exportBox)) {
         mountExportPanel();
       }
     };
@@ -2292,15 +2506,16 @@ function renderVideos(tabState) {
           dlBtn.disabled = true;
           setStatus('Starting download…');
           try {
-            const res = await startDownload({
+            const effectiveTitle = getEffectiveCardTitle(item, displayTitle);
+            const res = await startDownload(withCustomFilenameOverride({
               type: 'START_DIRECT_DOWNLOAD',
               url: item.url,
-              title: displayTitle,
+              title: effectiveTitle,
               ext: item.ext || 'mp4',
               tabId: currentTab?.id
-            });
+            }, itemKey));
             if (res?.ok) {
-              const feedback = formatStartFeedback(res, displayTitle);
+              const feedback = formatStartFeedback(res, effectiveTitle);
               dlBtn.textContent = feedback.buttonText;
               setStatus(feedback.statusText);
               setTimeout(() => {
@@ -2355,17 +2570,18 @@ function renderVideos(tabState) {
           dlBestBtn.disabled = true;
           setStatus('Preparing HLS stream…');
           try {
-            const res = await startDownload({
+            const effectiveTitle = getEffectiveCardTitle(item, displayTitle);
+            const res = await startDownload(withCustomFilenameOverride({
               type: 'START_HLS_DOWNLOAD',
               url: item.url,
               audioUrl: item.audioUrl || null,
-              title: displayTitle,
+              title: effectiveTitle,
               tabId: currentTab?.id
-            });
+            }, itemKey));
             if (!res?.ok) {
               setStatus(res?.error || 'Could not start stream download.');
             } else {
-              const feedback = formatStartFeedback(res, displayTitle);
+              const feedback = formatStartFeedback(res, effectiveTitle);
               setStatus(feedback.statusText);
             }
           } catch (err) {
@@ -2435,16 +2651,17 @@ function renderVideos(tabState) {
           dlDashBtn.disabled = true;
           setStatus('Preparing DASH stream…');
           try {
-            const res = await startDownload({
+            const effectiveTitle = getEffectiveCardTitle(item, displayTitle);
+            const res = await startDownload(withCustomFilenameOverride({
               type: 'START_DASH_DOWNLOAD',
               url: item.url,
-              title: displayTitle,
+              title: effectiveTitle,
               tabId: currentTab?.id
-            });
+            }, itemKey));
             if (!res?.ok) {
               setStatus(res?.error || 'Could not start DASH download.');
             } else {
-              const feedback = formatStartFeedback(res, displayTitle);
+              const feedback = formatStartFeedback(res, effectiveTitle);
               setStatus(feedback.statusText);
             }
           } catch (err) {
@@ -2521,17 +2738,18 @@ function renderVideos(tabState) {
               : 'FFmpeg Companion required for MSE download…'
           );
           try {
-            const res = await startDownload({
+            const effectiveTitle = getEffectiveCardTitle(item, displayTitle);
+            const res = await startDownload(withCustomFilenameOverride({
               type: 'START_MSE_DOWNLOAD',
               tabId: currentTab?.id,
               frameId: item.frameId,
               streamId: item.streamId,
-              title: displayTitle
-            });
+              title: effectiveTitle
+            }, itemKey));
             if (!res?.ok) {
               setStatus(res?.error || 'Could not export MSE stream.');
             } else {
-              const feedback = formatStartFeedback(res, displayTitle);
+              const feedback = formatStartFeedback(res, effectiveTitle);
               setStatus(feedback.statusText);
             }
           } catch (err) {
@@ -2618,8 +2836,10 @@ function renderVideos(tabState) {
       displayTitle,
       checkbox,
       batchKey,
+      filterReasons: reasons,
       controlsSig,
       metaSig,
+      onTitleChanged: isEligible ? onTitleChanged : null,
       syncSettings: () => {
         syncCardSettings?.();
         if (isEligible) syncExportSettings();
@@ -2652,9 +2872,14 @@ function updateSettingsHint(errorText = '') {
   const format = normalizeOutputFormat(elements.optOutputFormat?.value ?? latestSettings.outputFormat);
   const subMode = normalizeSubtitleMode(elements.optSubtitleMode?.value ?? latestSettings.subtitleMode);
   const skipIntroSec = normalizeSkipIntroSec(elements.optSkipIntroSec?.value ?? latestSettings.skipIntroSec);
+  const skipIntroMode = normalizeSkipIntroMode(elements.optSkipIntroMode?.value ?? latestSettings.skipIntroMode);
   if (skipIntroSec > 0 && !latestCompanion.connected) {
     elements.settingsHint.className = 'settings-hint is-warn';
     elements.settingsHint.textContent = 'Skip intro requires the FFmpeg Companion. Matching downloads will stop until it is connected.';
+    elements.settingsHint.hidden = false;
+  } else if (skipIntroSec > 0 && skipIntroMode === 'smart' && latestCompanion.connected && latestCompanion.supportsSmartCut === false) {
+    elements.settingsHint.className = 'settings-hint is-warn';
+    elements.settingsHint.textContent = 'Smart cut needs the updated FFmpeg Companion.';
     elements.settingsHint.hidden = false;
   } else if (format === 'mkv' && !latestCompanion.connected) {
     elements.settingsHint.className = 'settings-hint is-warn';
@@ -2690,6 +2915,12 @@ function renderSettings(settings = {}, { preserveFocused = false } = {}) {
   });
   setIfUnfocused(elements.optMaxHeight, (el) => {
     el.value = String(normalized.maxHeight);
+  });
+  setIfUnfocused(elements.optCodecPreference, (el) => {
+    el.value = normalized.codecPreference;
+  });
+  setIfUnfocused(elements.optEncodeQuality, (el) => {
+    el.value = normalized.encodeQuality;
   });
   setIfUnfocused(elements.optOutputFormat, (el) => {
     el.value = normalized.outputFormat;
@@ -2799,7 +3030,7 @@ async function settingsChanged(statusText = 'Settings saved.') {
     elements.optSkipIntroMode ? elements.optSkipIntroMode.value : latestSettings.skipIntroMode
   ).toLowerCase();
   if (!VALID_SKIP_INTRO_MODES.has(rawSkipIntroMode)) {
-    const errMsg = 'Intro cut mode must be fast or precise.';
+    const errMsg = 'Intro cut mode must be fast, smart, or precise.';
     settingsErrorMessage = errMsg;
     updateSettingsHint(errMsg);
     setStatus(errMsg);
@@ -2873,6 +3104,8 @@ async function settingsChanged(statusText = 'Settings saved.') {
   const nextSettings = {
     maxConcurrent: normalizeMaxConcurrent(elements.optMaxConcurrent?.value),
     maxHeight: normalizeMaxHeight(elements.optMaxHeight?.value),
+    codecPreference: normalizeCodecPreference(elements.optCodecPreference?.value ?? latestSettings.codecPreference),
+    encodeQuality: normalizeEncodeQuality(elements.optEncodeQuality?.value ?? latestSettings.encodeQuality),
     outputFormat: normalizeOutputFormat(elements.optOutputFormat?.value),
     audioLanguage: audioCheck.value,
     subtitleMode: normalizeSubtitleMode(elements.optSubtitleMode?.value),
@@ -3100,6 +3333,12 @@ elements.clearJobsBtn.addEventListener('click', async () => {
 
 elements.optMaxConcurrent.addEventListener('change', () => settingsChanged('Simultaneous downloads setting saved.'));
 elements.optMaxHeight.addEventListener('change', () => settingsChanged('Max quality setting saved.'));
+if (elements.optCodecPreference) {
+  elements.optCodecPreference.addEventListener('change', () => settingsChanged('Codec preference saved.'));
+}
+if (elements.optEncodeQuality) {
+  elements.optEncodeQuality.addEventListener('change', () => settingsChanged('Re-encode quality saved.'));
+}
 elements.optOutputFormat.addEventListener('change', () => settingsChanged('Stream format setting saved.'));
 elements.optAudioLang.addEventListener('change', () => settingsChanged('Audio language saved.'));
 elements.optSubtitleMode.addEventListener('change', () => settingsChanged('Subtitle mode saved.'));
@@ -3174,7 +3413,12 @@ if (elements.batchDownloadBtn) {
     const eligibleItems = dedupeBatchItems(selectedEntries.map((entry) => entry.item));
     const titleByItem = new Map(selectedEntries.map((entry) => [entry.item, entry.title]));
     const batchPayloads = eligibleItems
-      .map((item) => buildStartPayload(item, titleByItem.get(item) || 'Video', currentTab.id))
+      .map((item) => {
+        const itemKey = getVideoItemKey(item);
+        const itemTitle = customTitles.get(itemKey) || titleByItem.get(item) || 'Video';
+        const payload = buildStartPayload(item, itemTitle, currentTab.id);
+        return payload ? withCustomFilenameOverride(payload, itemKey) : null;
+      })
       .filter(Boolean);
 
     if (batchPayloads.length === 0) {

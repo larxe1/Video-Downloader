@@ -1,17 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildQualityDetailLabel,
   classifyHlsPlaylistRole,
   classifyMediaRequest,
   cleanVideoTitle,
   estimateHlsBytes,
   extractAudioBitrateHint,
   formatBytes,
+  formatCodecFamily,
   formatDuration,
   getDedupeKey,
   getHlsAssetGroupKey,
   getNameFromUrl,
   isGenericTitle,
+  parseContentDispositionFilename,
   parseM3u8,
   pickVideoThumbnail,
   reconcileHlsItems,
@@ -701,4 +704,189 @@ test('sanitizeFilename normalizes smart quotes/dashes and truncates cleanly at w
   assert.ok(stem.length <= 100, `Expected stem <= 100 chars, got ${stem.length}: ${stem}`);
   assert.ok(!/[.,;:!?\-\s]$/.test(stem), `Should not end with trailing punctuation: "${stem}"`);
   assert.ok(longRaw.startsWith(stem), `Expected word-boundary prefix, got: "${stem}"`);
+});
+
+test('cleanVideoTitle dynamically strips siteName, hostname stem, and generic watch suffixes', () => {
+  assert.equal(
+    cleanVideoTitle('Mountain Bike Run | ExampleSite', { siteName: 'ExampleSite' }),
+    'Mountain Bike Run'
+  );
+  assert.equal(
+    cleanVideoTitle('Sunset Timelapse - example.com', { pageUrl: 'https://www.example.com/watch/42' }),
+    'Sunset Timelapse'
+  );
+  assert.equal(
+    cleanVideoTitle('Coastal Drone Footage | MyCoolTube', { pageUrl: 'https://video.mycooltube.co.uk/v/99' }),
+    'Coastal Drone Footage'
+  );
+  assert.equal(
+    cleanVideoTitle('Epic Skate Session - Watch Free HD | SkateHub', {
+      pageUrl: 'https://skatehub.io/clip/1',
+      siteName: 'SkateHub'
+    }),
+    'Epic Skate Session'
+  );
+  // Backward compatible when options omitted
+  assert.equal(
+    cleanVideoTitle('Original Title | CustomBrand'),
+    'Original Title | CustomBrand'
+  );
+});
+
+test('parseContentDispositionFilename handles RFC 5987, quotes, traversal, control chars, and generics', () => {
+  assert.equal(
+    parseContentDispositionFilename("attachment; filename*=UTF-8''Cafe%20Tour%20%284K%29.mp4"),
+    'Cafe Tour (4K)'
+  );
+  assert.equal(
+    parseContentDispositionFilename('attachment; filename="fallback.mp4"; filename*=utf-8\'en\'Don%27t%20Blink.webm'),
+    "Don't Blink"
+  );
+  assert.equal(
+    parseContentDispositionFilename('attachment; filename="../../secret/Summer Trip.mp4"'),
+    'Summer Trip'
+  );
+  assert.equal(
+    parseContentDispositionFilename('attachment; filename="bad\u0007control\tname.mkv"'),
+    'bad control name'
+  );
+  assert.equal(
+    parseContentDispositionFilename('attachment; filename*=UTF-8\'\'%E0%A4%A; filename="Fallback Clip.mp4"'),
+    'Fallback Clip'
+  );
+  assert.equal(parseContentDispositionFilename('attachment; filename="video.mp4"'), '');
+  assert.equal(parseContentDispositionFilename('attachment; filename="123456.mp4"'), '');
+  assert.equal(parseContentDispositionFilename(''), '');
+  assert.equal(parseContentDispositionFilename(null), '');
+});
+
+test('pickVideoThumbnail defers intro-tagged frameThumbnail behind posters and pageThumbnail', () => {
+  const introItem = {
+    poster: null,
+    frameThumbnail: 'data:image/webp;base64,INTROFRAME',
+    isIntroFrame: true
+  };
+  const metaWithPageThumb = {
+    activeMeta: {
+      poster: 'https://cdn.example.com/active-poster.jpg',
+      frameThumbnail: 'data:image/webp;base64,ACTIVEINTRO',
+      isIntroFrame: true
+    },
+    pageThumbnail: 'https://cdn.example.com/jsonld-thumb.jpg'
+  };
+
+  // activeMeta poster beats intro item frame
+  assert.equal(
+    pickVideoThumbnail(introItem, metaWithPageThumb),
+    'https://cdn.example.com/active-poster.jpg'
+  );
+
+  // pageThumbnail beats intro frame when no posters exist
+  assert.equal(
+    pickVideoThumbnail(introItem, {
+      activeMeta: {
+        poster: null,
+        frameThumbnail: 'data:image/webp;base64,ACTIVEINTRO',
+        isIntroFrame: true
+      },
+      pageThumbnail: 'https://cdn.example.com/jsonld-thumb.jpg'
+    }),
+    'https://cdn.example.com/jsonld-thumb.jpg'
+  );
+
+  // Intro frame still used when nothing else is valid
+  assert.equal(
+    pickVideoThumbnail(introItem, { pageThumbnail: 'javascript:alert(1)' }),
+    'data:image/webp;base64,INTROFRAME'
+  );
+
+  // Non-intro frame retains normal priority over activeMeta.poster and pageThumbnail
+  assert.equal(
+    pickVideoThumbnail(
+      {
+        poster: null,
+        frameThumbnail: 'data:image/webp;base64,POSTINTRO',
+        isIntroFrame: false
+      },
+      metaWithPageThumb
+    ),
+    'data:image/webp;base64,POSTINTRO'
+  );
+});
+
+test('formatCodecFamily and buildQualityDetailLabel format rich labels with backward compatibility', () => {
+  assert.equal(formatCodecFamily('av01.0.08M.08,mp4a.40.2'), 'AV1');
+  assert.equal(formatCodecFamily('hvc1.2.4.L150.B0'), 'HEVC');
+  assert.equal(formatCodecFamily('hev1.1.6.L93.B0'), 'HEVC');
+  assert.equal(formatCodecFamily('vp09.00.10.08'), 'VP9');
+  assert.equal(formatCodecFamily('avc1.640028,mp4a.40.2'), 'H.264');
+  assert.equal(formatCodecFamily('mp4a.40.2'), '');
+  assert.equal(formatCodecFamily(''), '');
+
+  assert.equal(
+    buildQualityDetailLabel({
+      height: 1080,
+      frameRate: 59.94,
+      hdr: true,
+      codecFamily: 'HEVC',
+      bandwidth: 6_400_000,
+      qualityLabel: '1080p'
+    }),
+    '1080p60 HDR · HEVC · 6.4 Mbps'
+  );
+
+  assert.equal(
+    buildQualityDetailLabel({
+      height: 720,
+      frameRate: 30,
+      hdr: false,
+      codecFamily: 'H.264',
+      bandwidth: 950_000,
+      qualityLabel: '720p'
+    }),
+    '720p · H.264 · 950 kbps'
+  );
+
+  // No high fps, hdr, codecFamily, or bandwidth -> unchanged qualityLabel
+  assert.equal(
+    buildQualityDetailLabel({
+      height: 1080,
+      frameRate: 30,
+      hdr: false,
+      codecFamily: '',
+      bandwidth: 0,
+      qualityLabel: '1080p'
+    }),
+    '1080p'
+  );
+});
+
+test('parseM3u8 parses FRAME-RATE, VIDEO-RANGE, codecFamily, detailLabel, and audio CHANNELS/BANDWIDTH tie-breakers', () => {
+  const master = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Stereo",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2",BANDWIDTH=128000,URI="audio/en-2.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Surround",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="6/JOC",BANDWIDTH=384000,URI="audio/en-51.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Surround Low",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="6",BANDWIDTH=256000,URI="audio/en-51-low.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=6400000,RESOLUTION=1920x1080,FRAME-RATE=59.94,VIDEO-RANGE=PQ,CODECS="hvc1.2.4.L150.B0,mp4a.40.2",AUDIO="aud"
+1080p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,FRAME-RATE=30,VIDEO-RANGE=SDR,CODECS="avc1.4d401f"
+720p/index.m3u8
+`;
+  const parsed = parseM3u8(master, 'https://cdn.example.com/hls/master.m3u8');
+  assert.equal(parsed.variants[0].qualityLabel, '1080p');
+  assert.equal(parsed.variants[0].frameRate, 59.94);
+  assert.equal(parsed.variants[0].hdr, true);
+  assert.equal(parsed.variants[0].codecFamily, 'HEVC');
+  assert.equal(parsed.variants[0].detailLabel, '1080p60 HDR · HEVC · 6.4 Mbps');
+  // Prefers higher channels (6) and then higher bandwidth (384000) among equal DEFAULT/AUTOSELECT
+  assert.equal(parsed.variants[0].audioUri, 'https://cdn.example.com/hls/audio/en-51.m3u8');
+
+  assert.equal(parsed.variants[1].frameRate, 30);
+  assert.equal(parsed.variants[1].hdr, false);
+  assert.equal(parsed.variants[1].codecFamily, 'H.264');
+  assert.equal(parsed.variants[1].detailLabel, '720p · H.264 · 2.0 Mbps');
+
+  assert.equal(parsed.audioTracks[0].channels, 2);
+  assert.equal(parsed.audioTracks[0].bandwidth, 128000);
+  assert.equal(parsed.audioTracks[1].channels, 6);
+  assert.equal(parsed.audioTracks[1].bandwidth, 384000);
 });

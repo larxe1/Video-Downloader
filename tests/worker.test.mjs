@@ -803,3 +803,234 @@ test('late-detected live HLS stream drops autoSkipIntro cleanly with warning; ST
   assert.equal(job2.request.exportOptions, null);
   assert.match(job2.request.initialWarning, /Skipped intro cut \(12s\) because video is only 5s long; saved uncut\./);
 });
+
+test('cross-origin iframe title propagation, Content-Disposition fallback, and thumbnail overwrite guard', async t => {
+  const { send, session } = await fixture(t, {});
+  const onMessage = chrome.runtime.onMessage;
+  const sendFromFrame = (type, fields, sender) =>
+    new Promise(resolve => onMessage.fire({ type, ...fields }, sender, resolve));
+
+  // 1. Main frame establishes pageTitle + siteName; subframe with generic title inherits main frame title & cannot overwrite siteName
+  await sendFromFrame('CONTENT_VIDEOS_FOUND', {
+    payload: {
+      pageTitle: 'Quantum Computing Explained - CourseHub',
+      siteName: 'CourseHub',
+      pageUrl: 'https://coursehub.example/watch/1',
+      videos: [],
+      sniffedManifests: [],
+      mseStreams: []
+    }
+  }, { tab: { id: 3, url: 'https://coursehub.example/watch/1', title: 'Quantum Computing Explained - CourseHub' }, frameId: 0 });
+
+  assert.equal(session.data.tabMeta['3'].pageTitle, 'Quantum Computing Explained');
+  assert.equal(session.data.tabMeta['3'].mainFrameTitle, 'Quantum Computing Explained');
+  assert.equal(session.data.tabMeta['3'].siteName, 'CourseHub');
+
+  await sendFromFrame('CONTENT_VIDEOS_FOUND', {
+    payload: {
+      pageTitle: 'Video Player',
+      siteName: 'EmbedHost',
+      pageUrl: 'https://embed.other.example/player',
+      videos: [{
+        url: 'https://cdn.other.example/lecture.mp4',
+        frameThumbnail: 'data:image/webp;base64,INTRO1',
+        frameTimeSec: 1.5,
+        isIntroFrame: true
+      }],
+      activeMeta: {
+        title: 'Video Player',
+        frameThumbnail: 'data:image/webp;base64,INTRO1',
+        frameTimeSec: 1.5,
+        isIntroFrame: true
+      }
+    }
+  }, { tab: { id: 3, url: 'https://coursehub.example/watch/1', title: 'Quantum Computing Explained - CourseHub' }, frameId: 2 });
+
+  assert.equal(session.data.tabMeta['3'].pageTitle, 'Quantum Computing Explained');
+  assert.equal(session.data.tabMeta['3'].siteName, 'CourseHub');
+  let item = session.data.tabMedia['3'].find(i => i.url === 'https://cdn.other.example/lecture.mp4');
+  assert.equal(item.title, 'Quantum Computing Explained');
+  assert.equal(item.frameThumbnail, 'data:image/webp;base64,INTRO1');
+  assert.equal(item.isIntroFrame, true);
+  assert.equal(item.frameTimeSec, 1.5);
+
+  // 2. Post-intro frame ALWAYS replaces intro frame; subsequent intro frame NEVER overwrites post-intro frame
+  await sendFromFrame('CONTENT_VIDEOS_FOUND', {
+    payload: {
+      pageTitle: '',
+      videos: [{
+        url: 'https://cdn.other.example/lecture.mp4',
+        frameThumbnail: 'data:image/webp;base64,POSTINTRO',
+        frameTimeSec: 8.2,
+        isIntroFrame: false
+      }],
+      activeMeta: {
+        title: '',
+        frameThumbnail: 'data:image/webp;base64,POSTINTRO',
+        frameTimeSec: 8.2,
+        isIntroFrame: false
+      }
+    }
+  }, { tab: { id: 3, url: 'https://coursehub.example/watch/1', title: 'Quantum Computing Explained - CourseHub' }, frameId: 2 });
+
+  item = session.data.tabMedia['3'].find(i => i.url === 'https://cdn.other.example/lecture.mp4');
+  assert.equal(item.frameThumbnail, 'data:image/webp;base64,POSTINTRO');
+  assert.equal(item.isIntroFrame, false);
+  assert.equal(item.frameTimeSec, 8.2);
+  assert.equal(session.data.tabMeta['3'].activeMeta.frameThumbnail, 'data:image/webp;base64,POSTINTRO');
+  assert.equal(session.data.tabMeta['3'].activeMeta.isIntroFrame, false);
+
+  await sendFromFrame('CONTENT_VIDEOS_FOUND', {
+    payload: {
+      pageTitle: '',
+      videos: [{
+        url: 'https://cdn.other.example/lecture.mp4',
+        frameThumbnail: 'data:image/webp;base64,INTRO2',
+        frameTimeSec: 0.4,
+        isIntroFrame: true
+      }],
+      activeMeta: {
+        title: '',
+        frameThumbnail: 'data:image/webp;base64,INTRO2',
+        frameTimeSec: 0.4,
+        isIntroFrame: true
+      }
+    }
+  }, { tab: { id: 3, url: 'https://coursehub.example/watch/1', title: 'Quantum Computing Explained - CourseHub' }, frameId: 2 });
+
+  item = session.data.tabMedia['3'].find(i => i.url === 'https://cdn.other.example/lecture.mp4');
+  assert.equal(item.frameThumbnail, 'data:image/webp;base64,POSTINTRO');
+  assert.equal(item.isIntroFrame, false);
+  assert.equal(session.data.tabMeta['3'].activeMeta.frameThumbnail, 'data:image/webp;base64,POSTINTRO');
+
+  // 3. Subframe PAGE_MANIFEST_SNIFFED and PAGE_MSE_UPDATED inherit sender.tab.title when tabMeta is empty
+  await sendFromFrame('PAGE_MANIFEST_SNIFFED', {
+    payload: { url: 'https://cdn.other.example/stream.m3u8', kind: 'hls', pageTitle: 'Embedded Video' }
+  }, { tab: { id: 9, url: 'https://lectures.example/ep2', title: 'Episode 2: Sorting - Lectures' }, frameId: 3 });
+
+  const hlsItem = session.data.tabMedia['9'].find(i => i.url === 'https://cdn.other.example/stream.m3u8');
+  assert.equal(hlsItem.title, 'Episode 2: Sorting');
+
+  await sendFromFrame('PAGE_MSE_UPDATED', {
+    payload: { stream: { streamId: 's1', hasVideo: true, hasAudio: true }, pageTitle: '' }
+  }, { tab: { id: 9, url: 'https://lectures.example/ep2', title: 'Episode 2: Sorting - Lectures' }, frameId: 3 });
+
+  const mseItem = session.data.tabMedia['9'].find(i => i.streamId === 's1');
+  assert.equal(mseItem.title, 'Episode 2: Sorting');
+
+  // 4. onHeadersReceived derives clean fallback title from Content-Disposition for direct media
+  chrome.webRequest.onHeadersReceived.fire({
+    tabId: 11,
+    statusCode: 200,
+    url: 'https://files.example/download?id=999',
+    responseHeaders: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Length', value: '500000' },
+      { name: 'Content-Disposition', value: 'attachment; filename*=UTF-8\'\'Summer%20Keynote%202026.mp4' }
+    ]
+  });
+  await until(() => session.data.tabMedia['11']?.length === 1);
+  assert.equal(session.data.tabMedia['11'][0].title, 'Summer Keynote 2026');
+
+  // 5. RESCAN_TAB inherits tab.title when main frame has generic title and subframe has empty title
+  chrome.tabs.get = async () => ({ id: 12, url: 'https://video.example/show', title: 'Nature Documentary - Video' });
+  chrome.scripting = {
+    async executeScript(opts) {
+      if (opts.files) return [];
+      return [
+        { frameId: 1, result: { pageTitle: '', videos: [{ url: 'https://cdn.example/doc.mp4' }] } },
+        { frameId: 0, result: { pageTitle: 'Video', siteName: 'Video', videos: [] } }
+      ];
+    }
+  };
+  const rescan = await send('RESCAN_TAB', { tabId: 12 });
+  assert.equal(rescan.ok, true);
+  assert.equal(session.data.tabMeta['12'].pageTitle, 'Nature Documentary');
+  assert.equal(session.data.tabMedia['12'][0].title, 'Nature Documentary');
+});
+
+test('Smart Cut companion guards and encodeQuality high propagation into exportOptions and start_job', async t => {
+  const mediaItem = { ...video(1), kind: 'direct', pageUrl: 'https://school.test/lesson', duration: 60 };
+
+  // 1. Offline companion fails smart cut with exact message
+  const offline = await fixture(t, {}, { tabMedia: { 3: [mediaItem] } });
+  const offJob = await offline.send('START_DIRECT_DOWNLOAD', {
+    ...video(1),
+    exportOptions: { audioFormat: null, trim: { start: 2, end: 10, mode: 'smart' } }
+  });
+  await until(() => offline.job(offJob.jobId).status === 'error');
+  assert.equal(offline.job(offJob.jobId).error, 'Smart cut requires the FFmpeg Companion.');
+
+  // 2. Outdated companion (supportsSmartCut: false) fails smart cut with exact message
+  const outdated = await fixture(t, {}, { tabMedia: { 3: [mediaItem] } });
+  chrome.runtime.connectNative = () => {
+    const onMessage = event();
+    return {
+      onMessage, onDisconnect: event(), disconnect() {},
+      postMessage(msg) {
+        if (msg.type === 'ping') {
+          queueMicrotask(() => onMessage.fire({
+            ok: true, type: 'pong', supportsMkv: true, supportsSubtitles: true,
+            supportsAudioExport: true, supportsTrim: true, supportsOpenEndTrim: true,
+            supportsSmartCut: false
+          }));
+        }
+      }
+    };
+  };
+  const oldJob = await outdated.send('START_DIRECT_DOWNLOAD', {
+    ...video(1),
+    exportOptions: { audioFormat: null, trim: { start: 2, end: 10, mode: 'smart' } }
+  });
+  await until(() => outdated.job(oldJob.jobId).status === 'error');
+  assert.equal(outdated.job(oldJob.jobId).error, 'Smart cut needs the updated FFmpeg Companion.');
+
+  // 3. Updated companion with supportsSmartCut: true + encodeQuality: 'high' propagates encodeQuality into exportOptions & start_job
+  const ready = await fixture(t, { encodeQuality: 'high' }, { tabMedia: { 3: [mediaItem] } });
+  const runtime = chrome.runtime;
+  const offscreen = event();
+  runtime.onMessage = offscreen;
+  await import('../offscreen/offscreen.js?smart-cut-high');
+  runtime.sendMessage = async message => message.type.startsWith('OFFSCREEN_')
+    ? new Promise(resolve => offscreen.fire(message, {}, resolve))
+    : ready.send(message.type, message);
+  globalThis.fetch = async () => new Response('data', { headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4' } });
+  const native = [];
+  runtime.connectNative = () => {
+    const onMessage = event();
+    return {
+      onMessage, onDisconnect: event(), disconnect() {},
+      postMessage(msg) {
+        native.push(msg);
+        const answer = {
+          ping: {
+            type: 'pong', supportsMkv: true, supportsSubtitles: true,
+            supportsAudioExport: true, supportsTrim: true, supportsOpenEndTrim: true,
+            supportsSmartCut: true
+          },
+          start_job: { type: 'job_started' },
+          write_chunk: { type: 'chunk_ack', seq: msg.seq },
+          finish_job: { type: 'job_done', filename: 'Class 1 [2-10s].mp4', byteLength: 4, warnings: [] }
+        }[msg.type];
+        if (answer) queueMicrotask(() => onMessage.fire({ ok: true, ...answer }));
+      }
+    };
+  };
+
+  const state = await ready.send('GET_TAB_STATE');
+  assert.equal(state.companion.supportsSmartCut, true);
+  assert.equal(state.settings.encodeQuality, 'high');
+
+  const okJob = await ready.send('START_DIRECT_DOWNLOAD', {
+    ...video(1),
+    exportOptions: { audioFormat: null, trim: { start: 2, end: 10, mode: 'smart' } }
+  });
+  await until(() => ready.job(okJob.jobId).status === 'completed');
+  const startMsg = native.find(m => m.type === 'start_job');
+  assert.equal(startMsg.encodeQuality, 'high');
+  assert.deepEqual(startMsg.exportOptions, {
+    audioFormat: null,
+    trim: { start: 2, end: 10, mode: 'smart' },
+    encodeQuality: 'high'
+  });
+});

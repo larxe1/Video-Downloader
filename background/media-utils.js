@@ -300,6 +300,7 @@ const MEANINGLESS_URL_SEGMENTS = new Set([
 
 const SITE_SUFFIX_SLASH_RE = /\s+\/\s*(?:X|Twitter)$/i;
 const SITE_SUFFIX_SEP_RE = /\s+[|\-\u2013\u2014]\s*(?:YouTube|RedGIFs|Vimeo|Reddit|TikTok|Twitch|Streamable|Dailymotion|X|Twitter|Instagram|Facebook)$/i;
+const GENERIC_WATCH_SUFFIX_RE = /\s+[|\-\u2013\u2014]\s*(?:Watch(?:\s+Free)?(?:\s+HD|\s+Online)?|Free\s+HD(?:\s+Video)?|HD\s+Video|Full\s+Video(?:\s+Online)?)$/i;
 const NOTIFICATION_BADGE_RE = /^(?:\(\d+\+?\)|\[\d+\+?\]|[•·])\s*/;
 const TWITTER_TITLE_RE = /^(.+?)\s+on\s+(?:X|Twitter):\s*(.+)$/i;
 const TCO_URL_RE = /https?:\/\/t\.co\/[^\s"'\u201c\u201d\u2018\u2019<>()[\]]+/gi;
@@ -322,12 +323,65 @@ function stripNotificationBadges(value) {
   return out;
 }
 
-function stripSiteSuffixes(value) {
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getDynamicSiteSuffixRegexes(pageUrl, siteName) {
+  const regexes = [];
+  const seen = new Set();
+  const addSuffix = (label) => {
+    const clean = typeof label === 'string' ? label.replace(/\s+/g, ' ').trim() : '';
+    if (!clean || clean.length < 2) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    regexes.push(new RegExp(`\\s+[|\\-\\u2013\\u2014\\u00b7•/]\\s*${escapeRegExp(clean)}$`, 'i'));
+  };
+
+  if (typeof siteName === 'string' && siteName.trim()) {
+    addSuffix(siteName);
+  }
+
+  if (typeof pageUrl === 'string' && pageUrl.trim()) {
+    try {
+      const host = new URL(pageUrl).hostname.replace(/^www\./i, '');
+      if (host) {
+        addSuffix(host);
+        const parts = host.split('.').filter(Boolean);
+        if (parts.length >= 2) {
+          // Handle multi-part public suffixes like .co.uk
+          const stemIdx =
+            parts.length >= 3 && parts[parts.length - 1].length === 2 && /^(?:co|com|org|net|ac|gov)$/i.test(parts[parts.length - 2])
+              ? parts.length - 3
+              : parts.length - 2;
+          const stem = parts[stemIdx];
+          if (stem && stem.length >= 2) {
+            addSuffix(stem);
+          }
+        }
+      }
+    } catch {
+      // Ignore invalid pageUrl
+    }
+  }
+
+  return regexes;
+}
+
+function stripSiteSuffixes(value, dynamicRegexes = []) {
   let out = value;
   let prev;
   do {
     prev = out;
-    out = out.replace(SITE_SUFFIX_SLASH_RE, '').replace(SITE_SUFFIX_SEP_RE, '').trim();
+    out = out
+      .replace(SITE_SUFFIX_SLASH_RE, '')
+      .replace(SITE_SUFFIX_SEP_RE, '')
+      .replace(GENERIC_WATCH_SUFFIX_RE, '')
+      .trim();
+    for (const re of dynamicRegexes) {
+      out = out.replace(re, '').trim();
+    }
   } while (out !== prev);
   return out;
 }
@@ -403,29 +457,30 @@ export function isGenericTitle(title) {
  * Clean a raw page or video title into a concise, readable string.
  * Returns '' if nothing remains after cleaning.
  * @param {string|null|undefined} rawTitle
- * @param {{ pageUrl?: string }} [options]
+ * @param {{ pageUrl?: string, siteName?: string }} [options]
  * @returns {string}
  */
-export function cleanVideoTitle(rawTitle, { pageUrl } = {}) {
-  void pageUrl;
+export function cleanVideoTitle(rawTitle, { pageUrl, siteName } = {}) {
   if (typeof rawTitle !== 'string') return '';
 
   let text = rawTitle.replace(/\s+/g, ' ').trim();
   if (!text) return '';
 
+  const dynamicRegexes = getDynamicSiteSuffixRegexes(pageUrl, siteName);
+
   text = stripNotificationBadges(text);
-  text = stripSiteSuffixes(text);
+  text = stripSiteSuffixes(text, dynamicRegexes);
 
   const twitterMatch = text.match(TWITTER_TITLE_RE);
   if (twitterMatch) {
     const author = twitterMatch[1].trim();
-    let body = stripSurroundingQuotes(stripSiteSuffixes(twitterMatch[2]));
+    let body = stripSurroundingQuotes(stripSiteSuffixes(twitterMatch[2], dynamicRegexes));
     body = body
       .replace(TCO_URL_RE, ' ')
       .replace(TRAILING_URL_RE, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-    body = stripSurroundingQuotes(stripSiteSuffixes(body))
+    body = stripSurroundingQuotes(stripSiteSuffixes(body, dynamicRegexes))
       .replace(/\s+/g, ' ')
       .trim();
     if (author && body) {
@@ -439,7 +494,7 @@ export function cleanVideoTitle(rawTitle, { pageUrl } = {}) {
       .replace(TRAILING_URL_RE, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-    text = stripSiteSuffixes(text);
+    text = stripSiteSuffixes(text, dynamicRegexes);
     text = stripSurroundingQuotes(text);
   }
 
@@ -450,6 +505,64 @@ export function cleanVideoTitle(rawTitle, { pageUrl } = {}) {
 
   if (!text) return '';
   return truncateAtWordBoundary(text, 90);
+}
+
+/**
+ * Safely parse a Content-Disposition header for RFC 5987 filename*= or filename=.
+ * Strips directory segments, media extensions, and control chars.
+ * Returns '' if missing, empty, or generic.
+ * @param {string|null|undefined} headerValue
+ * @returns {string}
+ */
+export function parseContentDispositionFilename(headerValue) {
+  if (typeof headerValue !== 'string' || !headerValue.trim()) return '';
+
+  const normalizeCandidate = (raw) => {
+    if (typeof raw !== 'string') return '';
+    let cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+    if (!cleaned) return '';
+    const segments = cleaned.split(/[\\/]+/).filter(Boolean);
+    cleaned = segments.length > 0 ? segments[segments.length - 1] : '';
+    cleaned = cleaned.replace(/^['"]+|['"]+$/g, '').trim();
+    const dotIdx = cleaned.lastIndexOf('.');
+    if (dotIdx > 0) {
+      const ext = cleaned.slice(dotIdx + 1).toLowerCase();
+      if (MEDIA_EXT_TOKENS.has(ext)) {
+        cleaned = cleaned.slice(0, dotIdx).trim();
+      }
+    }
+    cleaned = cleaned.replace(/\s+/g, ' ').trim();
+    if (!cleaned || isGenericTitle(cleaned)) return '';
+    return cleaned;
+  };
+
+  // Prefer RFC 5987 filename*
+  const extMatch = headerValue.match(/filename\*\s*=\s*(?:"([^"]*)"|([^;\r\n]+))/i);
+  if (extMatch) {
+    const rawExt = (extMatch[1] !== undefined ? extMatch[1] : extMatch[2] || '').trim();
+    const parts = rawExt.split("'");
+    const encodedPart = parts.length >= 3 ? parts.slice(2).join("'") : rawExt;
+    let decoded = encodedPart;
+    try {
+      decoded = decodeURIComponent(encodedPart);
+    } catch {
+      decoded = '';
+    }
+    const candidate = normalizeCandidate(decoded);
+    if (candidate) return candidate;
+  }
+
+  // Fallback to filename=
+  const stdMatch = headerValue.match(/(?:^|[;\s])filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\r\n]+))/i);
+  if (stdMatch) {
+    const rawName = stdMatch[1] !== undefined
+      ? stdMatch[1].replace(/\\(["\\])/g, '$1')
+      : (stdMatch[2] || '').trim();
+    const candidate = normalizeCandidate(rawName);
+    if (candidate) return candidate;
+  }
+
+  return '';
 }
 
 /**
@@ -663,23 +776,107 @@ export function sanitizeThumbnailUrl(rawUrl) {
 
 /**
  * Select the highest-priority valid thumbnail URL for a detected media item.
+ * Intro-tagged frame thumbnails are deferred behind posters and pageThumbnail.
  * @param {object|null|undefined} item
  * @param {object|null|undefined} tabMeta
  * @returns {string|null}
  */
 export function pickVideoThumbnail(item, tabMeta) {
-  const candidates = [
-    item?.poster,
-    item?.frameThumbnail,
-    tabMeta?.activeMeta?.poster,
-    tabMeta?.activeMeta?.frameThumbnail,
-    tabMeta?.pageThumbnail
-  ];
+  const primary = [item?.poster];
+  const deferredIntro = [];
+
+  if (item?.isIntroFrame) {
+    deferredIntro.push(item?.frameThumbnail);
+  } else {
+    primary.push(item?.frameThumbnail);
+  }
+
+  primary.push(tabMeta?.activeMeta?.poster);
+
+  if (tabMeta?.activeMeta?.isIntroFrame) {
+    deferredIntro.push(tabMeta?.activeMeta?.frameThumbnail);
+  } else {
+    primary.push(tabMeta?.activeMeta?.frameThumbnail);
+  }
+
+  primary.push(tabMeta?.pageThumbnail);
+
+  const candidates = primary.concat(deferredIntro);
   for (const candidate of candidates) {
     const clean = sanitizeThumbnailUrl(candidate);
     if (clean) return clean;
   }
   return null;
+}
+
+/**
+ * Normalize a codec string (e.g. "av01.0.08M.08,mp4a.40.2") into a short video codec family.
+ * @param {string|null|undefined} codecs
+ * @returns {'AV1' | 'HEVC' | 'VP9' | 'H.264' | ''}
+ */
+export function formatCodecFamily(codecs) {
+  if (typeof codecs !== 'string' || !codecs.trim()) return '';
+  if (/\b(?:av01|av1)\b/i.test(codecs)) return 'AV1';
+  if (/\b(?:hvc1|hev1|hevc|h\.?265)\b/i.test(codecs)) return 'HEVC';
+  if (/\b(?:vp0?9|vp9)\b/i.test(codecs)) return 'VP9';
+  if (/\b(?:avc1|avc3|h\.?264)\b/i.test(codecs)) return 'H.264';
+  return '';
+}
+
+/**
+ * Build a concise human-readable quality detail label (e.g. "1080p60 HDR · HEVC · 6.4 Mbps").
+ * Returns qualityLabel unchanged when no high FPS (>= 45), HDR, codecFamily, or bandwidth is present.
+ * @param {{
+ *   height?: number,
+ *   frameRate?: number|null,
+ *   hdr?: boolean,
+ *   codecFamily?: string,
+ *   bandwidth?: number,
+ *   qualityLabel?: string
+ * }} [info]
+ * @returns {string}
+ */
+export function buildQualityDetailLabel({
+  height = 0,
+  frameRate = null,
+  hdr = false,
+  codecFamily = '',
+  bandwidth = 0,
+  qualityLabel = ''
+} = {}) {
+  const hasHighFps = typeof frameRate === 'number' && Number.isFinite(frameRate) && frameRate >= 45;
+  const hasHdr = Boolean(hdr);
+  const cleanCodec = typeof codecFamily === 'string' ? codecFamily.trim() : '';
+  const hasBandwidth = typeof bandwidth === 'number' && Number.isFinite(bandwidth) && bandwidth > 0;
+  const fallbackLabel =
+    qualityLabel ||
+    (height > 0 ? `${height}p` : (hasBandwidth ? `${Math.round(bandwidth / 1000)} kbps` : 'Stream'));
+
+  if (!hasHighFps && !hasHdr && !cleanCodec && !hasBandwidth) {
+    return fallbackLabel;
+  }
+
+  let lead = height > 0
+    ? `${height}p${hasHighFps ? Math.round(frameRate) : ''}`
+    : fallbackLabel;
+  if (hasHdr) {
+    lead = `${lead} HDR`;
+  }
+
+  const parts = [lead];
+  if (cleanCodec) {
+    parts.push(cleanCodec);
+  }
+  if (hasBandwidth) {
+    const bwLabel = bandwidth >= 1_000_000
+      ? `${(bandwidth / 1_000_000).toFixed(1)} Mbps`
+      : `${Math.round(bandwidth / 1000)} kbps`;
+    if (bwLabel !== lead) {
+      parts.push(bwLabel);
+    }
+  }
+
+  return parts.join(' \u00b7 ');
 }
 
 /**
@@ -755,31 +952,54 @@ function resolveSegmentKey(activeKeys) {
 
 /**
  * Pick the best matching audio track URI for a variant's audio group.
- * Prefers DEFAULT=YES, then AUTOSELECT=YES, then first track in the group.
+ * Prefers DEFAULT=YES, then AUTOSELECT=YES, then higher channels, then higher bandwidth, then first track.
  * If audioGroupId is omitted on a video-only codec variant, falls back to default/first audio track.
- * @param {Array<{ groupId: string, uri: string, isDefault: boolean, autoselect: boolean }>} audioTracks
+ * @param {Array<{ groupId: string, uri: string, isDefault: boolean, autoselect: boolean, channels?: number|null, bandwidth?: number }>} audioTracks
  * @param {string} audioGroupId
  * @param {string} [codecs='']
  * @returns {string|null}
  */
+function pickBestAudioTrack(tracks) {
+  if (!tracks || tracks.length === 0) return null;
+  let best = tracks[0];
+  for (let i = 1; i < tracks.length; i++) {
+    const cur = tracks[i];
+    if (Boolean(cur.isDefault) !== Boolean(best.isDefault)) {
+      if (cur.isDefault) best = cur;
+      continue;
+    }
+    if (Boolean(cur.autoselect) !== Boolean(best.autoselect)) {
+      if (cur.autoselect) best = cur;
+      continue;
+    }
+    const curCh = Number.isFinite(cur.channels) ? cur.channels : 0;
+    const bestCh = Number.isFinite(best.channels) ? best.channels : 0;
+    if (curCh !== bestCh) {
+      if (curCh > bestCh) best = cur;
+      continue;
+    }
+    const curBw = Number.isFinite(cur.bandwidth) ? cur.bandwidth : 0;
+    const bestBw = Number.isFinite(best.bandwidth) ? best.bandwidth : 0;
+    if (curBw > bestBw) {
+      best = cur;
+    }
+  }
+  return best;
+}
+
 function resolveVariantAudioUri(audioTracks, audioGroupId, codecs = '') {
   if (!Array.isArray(audioTracks) || audioTracks.length === 0) return null;
   if (!audioGroupId) {
     if (codecs && !/(mp4a|ac-3|ec-3|opus|flac|mp3|vorbis)/i.test(codecs)) {
-      const fallback =
-        audioTracks.find((t) => t.isDefault && t.uri) ||
-        audioTracks.find((t) => t.autoselect && t.uri) ||
-        audioTracks.find((t) => t.uri);
+      const candidates = audioTracks.filter((t) => t.uri);
+      const fallback = pickBestAudioTrack(candidates);
       return fallback ? fallback.uri : null;
     }
     return null;
   }
   const matching = audioTracks.filter((t) => t.groupId === audioGroupId && t.uri);
   if (matching.length === 0) return null;
-  const preferred =
-    matching.find((t) => t.isDefault) ||
-    matching.find((t) => t.autoselect) ||
-    matching[0];
+  const preferred = pickBestAudioTrack(matching);
   return preferred ? preferred.uri : null;
 }
 
@@ -835,13 +1055,18 @@ export function parseM3u8(text, baseUrl) {
         const attrs = parseHlsAttributes(line.slice('#EXT-X-MEDIA:'.length));
         const mediaType = (attrs.TYPE || '').toUpperCase();
         if (mediaType === 'AUDIO' && attrs.URI) {
+          const rawChannels = Number.parseInt(String(attrs.CHANNELS || ''), 10);
+          const channels = Number.isFinite(rawChannels) && rawChannels > 0 ? rawChannels : null;
+          const bandwidth = Number(attrs.BANDWIDTH) || 0;
           audioTracks.push({
             groupId: attrs['GROUP-ID'] || '',
             name: attrs.NAME || 'Audio',
             language: attrs.LANGUAGE || '',
             uri: new URL(attrs.URI, baseUrl).href,
             isDefault: (attrs.DEFAULT || '').toUpperCase() === 'YES',
-            autoselect: (attrs.AUTOSELECT || '').toUpperCase() === 'YES'
+            autoselect: (attrs.AUTOSELECT || '').toUpperCase() === 'YES',
+            channels,
+            bandwidth
           });
         } else if (mediaType === 'SUBTITLES' && attrs.URI && subtitleTracks.length < MAX_SUBTITLE_TRACKS) {
           const safeUrl = resolveSafeHttpUrl(attrs.URI, baseUrl);
@@ -895,6 +1120,21 @@ export function parseM3u8(text, baseUrl) {
         const width = resParts.length === 2 && Number.isFinite(resParts[0]) ? resParts[0] : 0;
         const height = resParts.length === 2 && Number.isFinite(resParts[1]) ? resParts[1] : 0;
         const bandwidth = Number(attrs.BANDWIDTH) || Number(attrs['AVERAGE-BANDWIDTH']) || 0;
+        const rawFps = attrs['FRAME-RATE'] !== undefined ? Number(attrs['FRAME-RATE']) : NaN;
+        const frameRate = Number.isFinite(rawFps) && rawFps > 0 ? Math.round(rawFps * 100) / 100 : null;
+        const videoRange = (attrs['VIDEO-RANGE'] || '').trim().toUpperCase();
+        const hdr = videoRange === 'PQ' || videoRange === 'HLG';
+        const codecs = attrs.CODECS || '';
+        const codecFamily = formatCodecFamily(codecs);
+        const qualityLabel = height ? `${height}p` : (bandwidth ? `${Math.round(bandwidth / 1000)} kbps` : 'Stream');
+        const detailLabel = buildQualityDetailLabel({
+          height,
+          frameRate,
+          hdr,
+          codecFamily,
+          bandwidth,
+          qualityLabel
+        });
 
         variants.push({
           url: new URL(nextUri, baseUrl).href,
@@ -902,8 +1142,12 @@ export function parseM3u8(text, baseUrl) {
           resolution,
           width,
           height,
-          qualityLabel: height ? `${height}p` : (bandwidth ? `${Math.round(bandwidth / 1000)} kbps` : 'Stream'),
-          codecs: attrs.CODECS || '',
+          frameRate,
+          hdr,
+          codecFamily,
+          qualityLabel,
+          detailLabel,
+          codecs,
           audioGroupId: attrs.AUDIO || '',
           subtitleGroupId: attrs.SUBTITLES || ''
         });

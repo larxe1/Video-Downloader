@@ -12,7 +12,7 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { exportPlan, checkResult, readExport } from './export.mjs';
+import { exportPlan, checkResult, readExport, buildVideoEncodeArgs, buildColorTagArgs, buildX265ColorParams, isHdrOr10Bit } from './export.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -511,7 +511,8 @@ export function buildFfmpegArgs({
   subtitleInput = null,
   outputFormat = 'mp4',
   outputPath,
-  forceVideoTranscode = false
+  forceVideoTranscode = false,
+  encodeQuality = 'balanced'
 }) {
   const format = normalizeOutputFormat(outputFormat);
   const warnings = [];
@@ -576,9 +577,11 @@ export function buildFfmpegArgs({
       args.push('-c:v', 'copy');
       videoCopyUsed = true;
     } else {
-      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p');
+      const enc = buildVideoEncodeArgs(videoStream, { format, encodeQuality });
+      args.push(...enc.args);
+      warnings.push(...enc.warnings);
       if (forceVideoTranscode) {
-        warnings.push(`Re-encoded video (${vCodec || 'unknown'}) to H.264 after stream copy failed.`);
+        warnings.push(`Re-encoded video (${vCodec || 'unknown'}) to ${enc.isHdrOr10Bit && format === 'mkv' ? 'HEVC' : 'H.264'} after stream copy failed.`);
       } else {
         warnings.push(`Transcoded non-MP4 video codec (${vCodec || 'unknown'}) to H.264.`);
       }
@@ -595,7 +598,7 @@ export function buildFfmpegArgs({
         args.push('-bsf:a', 'aac_adtstoasc');
       }
     } else {
-      args.push('-c:a', 'aac', '-b:a', '192k');
+      args.push('-c:a', 'aac', '-b:a', encodeQuality === 'high' ? '256k' : '192k');
       warnings.push(`Transcoded non-MP4 audio codec (${aCodec || 'unknown'}) to AAC.`);
     }
   } else {
@@ -706,7 +709,7 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
     const { stdout } = await spawnTracked(job, ffprobePath, [
       '-v', 'error',
       '-protocol_whitelist', 'file',
-      '-show_entries', 'stream=codec_type,codec_name,width,height,sample_rate,channels,duration:format=format_name,duration,start_time',
+      '-show_entries', 'stream=codec_type,codec_name,profile,pix_fmt,color_transfer,color_primaries,color_space,r_frame_rate,avg_frame_rate,width,height,sample_rate,channels,duration:format=format_name,duration,start_time',
       '-of', 'json',
       filePath
     ]);
@@ -796,9 +799,10 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
       return { path:listPath, isConcatList:true, container, probe:{...probes[0],format:{...probes[0].format,duration}} };
     }
 
-    // Parameters differ across discontinuity boundaries — concatenate via ffmpeg concat filter into an intermediate MP4
+    // Parameters differ across discontinuity boundaries — concatenate via ffmpeg concat filter into an intermediate file
     warnings.push(`Normalized ${sortedParts.length} ${track} discontinuity parts with differing stream parameters.`);
-    const mergedPath = path.join(job.tempDir, `merged_${track}.mp4`);
+    const mergedFormat = (job.outputFormat === 'mkv' && isHdrOr10Bit(firstVideo)) ? 'mkv' : 'mp4';
+    const mergedPath = path.join(job.tempDir, `merged_${track}.${mergedFormat}`);
     const filterArgs = ['-hide_banner', '-loglevel', 'error', '-y'];
     const concatFflags = (container === 'ts' || container === 'aac')
       ? '+genpts+discardcorrupt'
@@ -833,17 +837,220 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
     filterParts.push(`${concatInputs.join('')}concat=n=${sortedParts.length}:v=${vFlag}:a=${aFlag}${outLabels}`);
 
     filterArgs.push('-filter_complex', filterParts.join(';'));
+    const quality = job.encodeQuality || 'balanced';
     if (hasV) {
-      filterArgs.push('-map', '[vout]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p');
+      const enc = buildVideoEncodeArgs(firstVideo, { format: mergedFormat, encodeQuality: quality });
+      warnings.push(...enc.warnings);
+      filterArgs.push('-map', '[vout]', ...enc.args);
     }
     if (hasA) {
-      filterArgs.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
+      filterArgs.push('-map', '[aout]', '-c:a', 'aac', '-b:a', quality === 'high' ? '256k' : '192k');
     }
-    filterArgs.push('-avoid_negative_ts', 'make_zero', '-f', 'mp4', mergedPath);
+    filterArgs.push('-avoid_negative_ts', 'make_zero', '-f', mergedFormat === 'mkv' ? 'matroska' : 'mp4', mergedPath);
 
     await spawnTracked(job, ffmpegPath, filterArgs);
     const mergedProbe = await probeFile(job, ffprobePath, mergedPath);
-    return { path: mergedPath, isConcatList: false, container: 'mp4', probe: mergedProbe };
+    return { path: mergedPath, isConcatList: false, container: mergedFormat === 'mkv' ? 'direct' : 'mp4', probe: mergedProbe };
+  };
+
+  const parseSafeFrameRate = (videoStream) => {
+    for (const raw of [videoStream?.avg_frame_rate, videoStream?.r_frame_rate]) {
+      const s = String(raw || '').trim();
+      if (!/^\d+(?:\/\d+)?$/.test(s)) continue;
+      const [numStr, denStr = '1'] = s.split('/');
+      const num = Number(numStr);
+      const den = Number(denStr);
+      if (num > 0 && den > 0) {
+        const val = num / den;
+        if (val >= 1 && val <= 240) return s;
+      }
+    }
+    return null;
+  };
+
+  const mapH264Profile = (rawProfile, pixFmt) => {
+    if (pixFmt && /10le|10be|p010/i.test(pixFmt)) return null;
+    const p = String(rawProfile || '').trim().toLowerCase();
+    if (p === 'baseline' || p === 'constrained baseline') return 'baseline';
+    if (p === 'main') return 'main';
+    if (p === 'high') return 'high';
+    return null;
+  };
+
+  const runSmartCut = async ({ job, videoInput, trim, format, encodeQuality, targetPartPath, ffmpegPath, ffprobePath }) => {
+    const videoStream = (videoInput.probe?.streams || []).find((s) => s.codec_type === 'video') || null;
+    const audioStream = (videoInput.probe?.streams || []).find((s) => s.codec_type === 'audio') || null;
+    if (!videoStream) throw new Error('Smart cut requires a video stream.');
+    const vCodec = String(videoStream.codec_name || '').toLowerCase();
+    if (vCodec !== 'h264' && vCodec !== 'hevc') {
+      throw new Error(`Smart cut does not support video codec: ${vCodec || 'unknown'}`);
+    }
+    const hdr10 = isHdrOr10Bit(videoStream);
+    if (format === 'mp4' && hdr10) {
+      throw new Error('Smart cut cannot preserve 10-bit/HDR in MP4 without full transcode.');
+    }
+    if (vCodec === 'h264' && hdr10) {
+      throw new Error('Smart cut does not support 10-bit H.264.');
+    }
+
+    const rawStartTime = Number(videoInput.probe?.format?.start_time);
+    const startOffset = Number.isFinite(rawStartTime) && rawStartTime > 0.1 ? rawStartTime : 0;
+
+    const { stdout } = await spawnTracked(job, ffprobePath, [
+      '-v', 'error',
+      '-protocol_whitelist', 'file',
+      '-select_streams', 'v:0',
+      '-skip_frame', 'nokey',
+      '-show_entries', 'frame=pts_time,best_effort_timestamp_time',
+      '-of', 'json',
+      '-read_intervals', `${Math.max(0, startOffset + trim.start)}%+30`,
+      videoInput.path
+    ]);
+
+    let parsedFrames;
+    try {
+      parsedFrames = JSON.parse(stdout || '{}');
+    } catch {
+      throw new Error('Could not parse keyframe timestamps.');
+    }
+    const keyTimes = (Array.isArray(parsedFrames.frames) ? parsedFrames.frames : [])
+      .map((f) => {
+        const raw = f?.best_effort_timestamp_time ?? f?.pts_time;
+        const t = Number(raw);
+        return Number.isFinite(t) ? t - startOffset : null;
+      })
+      .filter((t) => t !== null)
+      .sort((a, b) => a - b);
+
+    const cutKeySec = keyTimes.find((t) => t > trim.start + 0.05 && (trim.end == null || t < trim.end - 0.1));
+    if (cutKeySec == null) {
+      throw new Error('No interior keyframe available for smart cut.');
+    }
+
+    const prefixDur = cutKeySec - trim.start;
+    const tailDur = trim.end != null ? trim.end - cutKeySec : null;
+    if (!(prefixDur > 0.02) || (tailDur != null && !(tailDur > 0.05))) {
+      throw new Error('Smart cut segment duration too short.');
+    }
+
+    const prefixPath = path.join(job.tempDir, 'smart_prefix.ts');
+    const tailPath = path.join(job.tempDir, 'smart_tail.ts');
+    const concatListPath = path.join(job.tempDir, 'smart_concat.txt');
+
+    const high = encodeQuality === 'high';
+    const audioBitrate = high ? '256k' : '192k';
+    const fps = parseSafeFrameRate(videoStream);
+    const colorTags = buildColorTagArgs(videoStream);
+    const rawPixFmt = String(videoStream.pix_fmt || '').trim().toLowerCase();
+    const pixFmt = vCodec === 'hevc' && hdr10
+      ? 'yuv420p10le'
+      : (/^(?:yuv420p|yuvj420p|yuv420p10le)$/.test(rawPixFmt) ? rawPixFmt : 'yuv420p');
+
+    const sampleRate = Number(audioStream?.sample_rate);
+    const validSr = Number.isFinite(sampleRate) && sampleRate >= 8000 && sampleRate <= 192000 ? String(Math.round(sampleRate)) : null;
+    const channels = Number(audioStream?.channels);
+    const validCh = Number.isFinite(channels) && channels >= 1 && channels <= 8 ? String(Math.round(channels)) : null;
+    const aCodec = String(audioStream?.codec_name || '').toLowerCase();
+    const canCopyTailAudio = Boolean(audioStream && aCodec === 'aac');
+
+    try {
+      const prefixArgs = [
+        '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
+        '-protocol_whitelist', 'file', '-fflags', '+genpts+discardcorrupt',
+        '-i', videoInput.path,
+        '-ss', String(trim.start),
+        '-t', String(prefixDur),
+        '-map_metadata', '-1', '-map_chapters', '-1', '-sn', '-dn',
+        '-map', '0:v:0'
+      ];
+      if (audioStream) prefixArgs.push('-map', '0:a:0');
+
+      if (vCodec === 'hevc') {
+        const x265Color = buildX265ColorParams(videoStream);
+        prefixArgs.push('-c:v', 'libx265', '-preset', high ? 'medium' : 'fast', '-crf', high ? '18' : '20', '-pix_fmt', pixFmt);
+        if (x265Color) prefixArgs.push('-x265-params', x265Color);
+      } else {
+        prefixArgs.push('-c:v', 'libx264', '-preset', high ? 'medium' : 'veryfast', '-crf', high ? '16' : '18', '-pix_fmt', pixFmt);
+        const h264Profile = mapH264Profile(videoStream.profile, pixFmt);
+        if (h264Profile) prefixArgs.push('-profile:v', h264Profile);
+      }
+      if (fps) prefixArgs.push('-r', fps);
+      if (colorTags.length) prefixArgs.push(...colorTags);
+
+      if (audioStream) {
+        prefixArgs.push('-c:a', 'aac', '-b:a', audioBitrate);
+        if (validSr) prefixArgs.push('-ar', validSr);
+        if (validCh) prefixArgs.push('-ac', validCh);
+      } else {
+        prefixArgs.push('-an');
+      }
+      prefixArgs.push('-f', 'mpegts', prefixPath);
+      await spawnTracked(job, ffmpegPath, prefixArgs);
+
+      const tailArgs = [
+        '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
+        '-ss', String(cutKeySec + 0.001),
+        '-protocol_whitelist', 'file', '-fflags', '+genpts+discardcorrupt',
+        '-i', videoInput.path
+      ];
+      if (tailDur != null) tailArgs.push('-t', String(tailDur));
+      tailArgs.push(
+        '-map_metadata', '-1', '-map_chapters', '-1', '-sn', '-dn',
+        '-map', '0:v:0'
+      );
+      if (audioStream) tailArgs.push('-map', '0:a:0');
+      tailArgs.push('-c:v', 'copy');
+      if (audioStream) {
+        if (canCopyTailAudio) {
+          tailArgs.push('-c:a', 'copy');
+        } else {
+          tailArgs.push('-c:a', 'aac', '-b:a', audioBitrate);
+          if (validSr) tailArgs.push('-ar', validSr);
+          if (validCh) tailArgs.push('-ac', validCh);
+        }
+      } else {
+        tailArgs.push('-an');
+      }
+      tailArgs.push('-f', 'mpegts', tailPath);
+      await spawnTracked(job, ffmpegPath, tailArgs);
+
+      const escapeConcat = (p) => p.replace(/\\/g, '/').replace(/'/g, "'\\''");
+      await fsp.writeFile(
+        concatListPath,
+        `file '${escapeConcat(prefixPath)}'\nfile '${escapeConcat(tailPath)}'\n`,
+        'utf8'
+      );
+
+      await fsp.rm(targetPartPath, { force: true }).catch(() => {});
+      const concatArgs = [
+        '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
+        '-protocol_whitelist', 'file', '-fflags', '+genpts+discardcorrupt',
+        '-f', 'concat', '-safe', '0',
+        '-i', concatListPath,
+        '-map_metadata', '-1', '-map_chapters', '-1', '-sn', '-dn',
+        '-map', '0:v:0'
+      ];
+      if (audioStream) concatArgs.push('-map', '0:a:0');
+      concatArgs.push('-c', 'copy');
+      if (audioStream && format === 'mp4') {
+        concatArgs.push('-bsf:a', 'aac_adtstoasc');
+      }
+      if (vCodec === 'hevc' && format === 'mp4') {
+        concatArgs.push('-tag:v', 'hvc1');
+      }
+      if (format === 'mkv') {
+        concatArgs.push('-avoid_negative_ts', 'make_zero', '-f', 'matroska', targetPartPath);
+      } else {
+        concatArgs.push('-avoid_negative_ts', 'make_zero', '-movflags', '+faststart', '-f', 'mp4', targetPartPath);
+      }
+      await spawnTracked(job, ffmpegPath, concatArgs);
+    } finally {
+      await Promise.allSettled([
+        fsp.rm(prefixPath, { force: true }),
+        fsp.rm(tailPath, { force: true }),
+        fsp.rm(concatListPath, { force: true })
+      ]);
+    }
   };
 
   const handleMessage = async (msg) => {
@@ -875,7 +1082,8 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             supportsSubtitles: true,
             supportsAudioExport: Boolean(ffmpegPath && ffprobePath),
             supportsTrim: Boolean(ffmpegPath && ffprobePath),
-            supportsOpenEndTrim: Boolean(ffmpegPath && ffprobePath)
+            supportsOpenEndTrim: Boolean(ffmpegPath && ffprobePath),
+            supportsSmartCut: Boolean(ffmpegPath && ffprobePath)
           });
           return;
         }
@@ -894,6 +1102,14 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
           const exportOptions = readExport(msg.exportOptions);
           if (exportOptions && msg.subtitle) throw new Error('Subtitles are not available for audio or clips.');
           const subtitlePayload = validateSubtitlePayload(msg.subtitle);
+
+          let encodeQuality = exportOptions?.encodeQuality === 'high' ? 'high' : 'balanced';
+          if (msg.encodeQuality !== undefined && msg.encodeQuality !== null && msg.encodeQuality !== '') {
+            if (!['balanced', 'high'].includes(msg.encodeQuality)) {
+              throw new Error('Invalid encodeQuality: must be "balanced" or "high".');
+            }
+            encodeQuality = msg.encodeQuality;
+          }
 
           const downloadsDir = await resolveDownloadsDir();
           const { targetDir, filename: videoFilename } = validateAndResolveOutput(
@@ -947,6 +1163,7 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             requestedFilename: filename,
             outputFormat,
             exportOptions,
+            encodeQuality,
             subtitle,
             videoContainer,
             hasAudio,
@@ -1111,18 +1328,20 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
           let retriedTranscode = false;
           let subtitleEmbedded = false;
 
-          const runMuxAttempt = async (withSubtitle, forceVideoTranscode) => {
+          const runMuxAttempt = async (withSubtitle, forceVideoTranscode, overrideExportOptions = null) => {
             await fsp.rm(target.partPath, { force: true }).catch(() => {});
-            const attempt = job.exportOptions ? exportPlan({
-              videoInput, audioInput, options:job.exportOptions, format:job.outputFormat,
-              output:target.partPath, forceVideoTranscode
+            const activeExportOptions = overrideExportOptions ?? job.exportOptions;
+            const attempt = activeExportOptions ? exportPlan({
+              videoInput, audioInput, options: activeExportOptions, format: job.outputFormat,
+              output: target.partPath, forceVideoTranscode, encodeQuality: job.encodeQuality
             }) : buildFfmpegArgs({
               videoInput,
               audioInput,
               subtitleInput: withSubtitle ? subtitleInput : null,
               outputFormat: job.outputFormat,
               outputPath: target.partPath,
-              forceVideoTranscode
+              forceVideoTranscode,
+              encodeQuality: job.encodeQuality
             });
             activeWarnings = attempt.warnings;
             usedVideoCopy = attempt.videoCopyUsed;
@@ -1133,47 +1352,109 @@ export function createCompanionSession({ send, hostDir = HOST_DIR }) {
             await spawnTracked(job, ffmpegPath, attempt.args, { redactStderr: usedSubtitle });
           };
 
-          const runTranscodeRetry = async (reasonWarning) => {
+          const runTranscodeRetry = async (reasonWarning, overrideExportOptions = null) => {
             retriedTranscode = true;
             if (reasonWarning) {
               warnings.push(reasonWarning);
             }
             if (usedSubtitle) {
               try {
-                await runMuxAttempt(true, true);
+                await runMuxAttempt(true, true, overrideExportOptions);
                 return;
               } catch (err) {
                 if (job.cancelled) return;
                 // Preserve video even if subtitle caused transcode failure
                 warnings.push('Subtitle embedding failed; saved video without subtitles.');
-                await runMuxAttempt(false, true);
+                await runMuxAttempt(false, true, overrideExportOptions);
                 return;
               }
             }
-            await runMuxAttempt(false, true);
+            await runMuxAttempt(false, true, overrideExportOptions);
           };
 
-          try {
-            await runMuxAttempt(usedSubtitle, false);
-          } catch (err) {
-            if (job.cancelled) return;
-            if (usedSubtitle) {
-              // Retry without captions FIRST to preserve original video quality and requested format
-              warnings.push('Subtitle embedding failed; saved video without subtitles.');
-              try {
-                await runMuxAttempt(false, false);
-              } catch (retryErr) {
-                if (job.cancelled) return;
-                if (!usedVideoCopy) {
-                  throw retryErr;
-                }
-                await runTranscodeRetry(null);
+          let smartCutDone = false;
+          if (job.exportOptions?.trim?.mode === 'smart' && !job.exportOptions.audioFormat) {
+            const rawDuration = Number(videoInput?.probe?.format?.duration);
+            const hasInputDuration = Number.isFinite(rawDuration) && rawDuration > 0;
+            const trim = job.exportOptions.trim;
+            if (hasInputDuration && trim.start >= rawDuration) {
+              if (!trim.autoSkipIntro) {
+                throw new Error('The requested clip is outside the source duration.');
               }
+              // autoSkipIntro beyond duration falls through to standard exportPlan uncut fallback
+            } else if (hasInputDuration && trim.end != null && trim.end > rawDuration + 0.25) {
+              throw new Error('The requested clip is outside the source duration.');
             } else {
-              if (!usedVideoCopy && !usedAudioCopy) {
-                throw err;
+              if (videoInput && !videoInput.isConcatList && !audioInput) {
+                try {
+                  await runSmartCut({
+                    job,
+                    videoInput,
+                    trim,
+                    format: job.outputFormat,
+                    encodeQuality: job.encodeQuality,
+                    targetPartPath: target.partPath,
+                    ffmpegPath,
+                    ffprobePath
+                  });
+                  if (job.cancelled) return;
+                  const smartStat = await fsp.stat(target.partPath);
+                  if (!smartStat || smartStat.size <= 0) {
+                    throw new Error('Smart cut produced an empty output file.');
+                  }
+                  const smartOutProbe = await probeFile(job, ffprobePath, target.partPath);
+                  if (job.cancelled) return;
+                  checkResult(smartOutProbe, job.exportOptions, false, {
+                    inputDuration: hasInputDuration ? rawDuration : null,
+                    skippedTrim: false
+                  });
+                  activeWarnings = ['Smart cut: exact start with stream-copied remainder.'];
+                  usedVideoCopy = false;
+                  usedAudioCopy = false;
+                  planInputDuration = hasInputDuration ? rawDuration : null;
+                  planSkippedTrim = false;
+                  smartCutDone = true;
+                } catch (smartErr) {
+                  if (job.cancelled) return;
+                  await fsp.rm(target.partPath, { force: true }).catch(() => {});
+                }
               }
-              await runTranscodeRetry(usedAudioCopy ? 'Audio copy failed. Re-encoded the track instead.' : null);
+
+              if (!smartCutDone) {
+                warnings.push('Smart cut fell back to precise re-encode for this source.');
+                const preciseOptions = {
+                  ...job.exportOptions,
+                  trim: { ...job.exportOptions.trim, mode: 'precise' }
+                };
+                await runMuxAttempt(false, false, preciseOptions);
+                smartCutDone = true;
+              }
+            }
+          }
+
+          if (!smartCutDone) {
+            try {
+              await runMuxAttempt(usedSubtitle, false);
+            } catch (err) {
+              if (job.cancelled) return;
+              if (usedSubtitle) {
+                // Retry without captions FIRST to preserve original video quality and requested format
+                warnings.push('Subtitle embedding failed; saved video without subtitles.');
+                try {
+                  await runMuxAttempt(false, false);
+                } catch (retryErr) {
+                  if (job.cancelled) return;
+                  if (!usedVideoCopy) {
+                    throw retryErr;
+                  }
+                  await runTranscodeRetry(null);
+                }
+              } else {
+                if (!usedVideoCopy && !usedAudioCopy) {
+                  throw err;
+                }
+                await runTranscodeRetry(usedAudioCopy ? 'Audio copy failed. Re-encoded the track instead.' : null);
+              }
             }
           }
 
